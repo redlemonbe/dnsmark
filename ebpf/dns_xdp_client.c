@@ -28,11 +28,23 @@ int dns_xdp_client(struct xdp_md *ctx)
         return XDP_PASS;
 
     __u16 eth_proto = __builtin_bswap16(eth->h_proto);
+    void *l3 = (void *)(eth + 1);
     struct udphdr *udp;
+
+    if (eth_proto == 0x8100) {
+        /* One 802.1Q tag: the reply comes in tagged when the NIC does not strip it
+         * (rx-vlan-offload off). Without this the tagged replies went to the kernel
+         * stack and a run on a VLAN completed nothing. */
+        struct { __be16 tci; __be16 proto; } *vlan = l3;
+        if ((void *)(vlan + 1) > data_end)
+            return XDP_PASS;
+        eth_proto = __builtin_bswap16(vlan->proto);
+        l3 = (void *)(vlan + 1);
+    }
 
     if (eth_proto == 0x0800) {
         /* IPv4 — constant IHL=20 (no options); packets with options pass through */
-        struct iphdr *ip = (void *)(eth + 1);
+        struct iphdr *ip = l3;
         if ((void *)(ip + 1) > data_end)
             return XDP_PASS;
         if (ip->protocol != 17)
@@ -42,7 +54,7 @@ int dns_xdp_client(struct xdp_md *ctx)
         udp = (struct udphdr *)((void *)ip + 20);
     } else if (eth_proto == 0x86DD) {
         /* IPv6 */
-        struct ipv6hdr *ip6 = (void *)(eth + 1);
+        struct ipv6hdr *ip6 = l3;
         if ((void *)(ip6 + 1) > data_end)
             return XDP_PASS;
         if (ip6->nexthdr != 17)

@@ -1,15 +1,15 @@
 [package]
 name = "dnsmark"
-version = "1.0.0"
+version = "1.0.5"
 edition = "2021"
-license = "AGPL-3.0-only"
+license = "MIT"
 description = "High-performance DNS benchmark — drop-in dnsperf replacement"
 repository = "https://github.com/redlemonbe/dnsmark"
 rust-version = "1.82"
 
 [features]
 default = ["xdp"]
-xdp = ["dep:aya", "dep:aya-ebpf-bindings"]
+xdp = ["dep:aya"]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -22,8 +22,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 csv = "1"
 rand = "0.8"
-hickory-proto = "0.24"
-socket2 = "0.5"
 num_cpus = "1"
 libc = "0.2"
 parking_lot = "0.12"
@@ -34,7 +32,11 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 aya = { version = "0.13", optional = true }
-aya-ebpf-bindings = { version = "0.1", optional = true }
+# DNS over QUIC (RFC 9250), src/transport/doq.rs. The stack Runbound serves DoQ with, so a
+# measurement shows its datapath and not a difference between two QUIC implementations.
+# `default-features = false` keeps the platform bits out; `rustls-ring` reuses the provider
+# dnsmark already links for DoT.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 
 [profile.release]
 opt-level = 3

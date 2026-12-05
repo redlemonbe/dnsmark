@@ -1,5 +1,4 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use crate::dns::parse_record_type;
 use super::{QueryEntry, QuerySource};
 
 static CORPUS: &str = include_str!("../../assets/builtin_corpus.txt");
@@ -13,13 +12,7 @@ impl BuiltinQuerySource {
     pub fn new() -> Self {
         let entries: Vec<QueryEntry> = CORPUS
             .lines()
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(|line| {
-                let mut parts = line.split_whitespace();
-                let name      = parts.next().unwrap_or("example.com").to_string();
-                let qtype_str = parts.next().unwrap_or("A");
-                QueryEntry { name, qtype: parse_record_type(qtype_str) }
-            })
+            .filter_map(|line| super::parse_corpus_line(line).expect("built-in corpus"))
             .collect();
         Self { entries, index: AtomicUsize::new(0) }
     }

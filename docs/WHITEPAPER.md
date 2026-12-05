@@ -29,11 +29,99 @@ chosen explicitly; dnsmark never silently changes datapath
 
 A run spawns **N worker threads**, each pinned to a CPU core
 (`tokio::task::spawn_blocking` + `pin_to_cpu(worker_id)`). Nothing is shared across
-workers on the hot path — each owns its own socket, its own in-flight table, and its own
-send/receive loop, and the outstanding gate is a **per-worker local counter, not a shared
-atomic** (see §5).
+workers on the hot path — each owns its sockets, their in-flight tables, and its own
+send/receive loop; the outstanding gate is a **per-client local counter, not a shared
+atomic** (see §5), and statistics are batched per thread and folded into the shared
+collector every 10 ms.
 
-- For UDP/TCP/DoT, N = `--clients` (`-c`).
+- For kernel UDP, `--clients` (`-c`) is the number of **sockets**, and
+  N = min(`-c`, `-T` or the usable physical cores): the sockets are dealt round-robin over the
+  N threads. One busy-polling thread per client past the core count is what made throughput
+  collapse (issue #20: 2.99 M q/s at 16 clients, 0.79 M at 32, on 16 cores). "Usable" means
+  inside the affinity mask the process inherited (`taskset`, cpuset), one logical CPU per
+  physical core, NIC-local NUMA node first.
+- **Where the receive softirq runs decides the kernel-transport ceiling.** A kernel run is
+  kernel time (1-4 % user, 91-95 % system on the worker CPUs), and its receive half runs in
+  softirq on the CPUs the NIC's queue interrupts are routed to. Left to the kernel those
+  land on a few CPUs of the NIC's node, some of them worker CPUs: they sit at 100 %, the
+  workers sharing a CPU with them starve, and throughput is bounded there. For a closed-loop
+  kernel-UDP run dnsmark moves the queue interrupts to the SMT siblings of that run's worker
+  cores and puts them back at the end - the mask and the CPU the kernel had chosen in it,
+  also after SIGINT, SIGTERM, SIGHUP, SIGQUIT or a panic; not after SIGKILL
+  (`--no-irq-steering` to opt out; needs root; nothing is moved without SMT). The sibling
+  threads can lie outside the affinity mask dnsmark was started with: they are the other
+  half of the cores it already occupies. X710, 16 worker cores, median of 3, steering off
+  then on, same interrupt placement before each run: 16 queues 3.25 -> 4.13 M q/s at 16
+  clients, 3.44 -> 4.38 M at 64, 3.16 -> 4.09 M at 256; 8 queues 2.99 -> 3.36 M, 3.54 ->
+  3.80 M, 3.39 -> 3.80 M. dnsmark does not change the number of queues (that resets the
+  link); it says so when there are fewer queues than worker cores.
+- **Each worker core sends on the transmit queue of its own core.** The buffer of a query
+  is freed by the completion interrupt of the transmit queue it left on. Drivers map queue n
+  to CPU n; a worker core that is not one of CPUs 0..n has no mapping, the queue then comes
+  from a hash of the flow, and the buffer is freed on another core than the one that
+  allocated it (73 cache misses per query measured on the worker CPUs). With the interrupts
+  on the workers' siblings, dnsmark maps each worker core (`xps_cpus`) to the queue whose
+  interrupt is on its own sibling, and writes the previous maps back at the end. Median of
+  3, 16 queues: 4.48 -> 4.89 M q/s at 64 clients, 4.11 -> 4.69 M at 256.
+- **Each client receives on the queue of its own core.** The NIC picks the receive queue of
+  a reply by the Toeplitz hash of its addresses and ports, through an indirection table.
+  The only input a generator controls is the client's source port, and the kernel picks
+  that: the replies of a socket owned by worker core A arrive on the queue served by core
+  B's sibling, and the queues are loaded by chance (64 clients, 16 queues: three interrupt
+  CPUs at 97-100 %, most others under 25 %; at 16 clients three queues received nothing).
+  dnsmark reads the NIC's hash key, hash fields and indirection table (`ETHTOOL_GRSSH`,
+  `ETHTOOL_GRXFH`; nothing is written), and binds each client socket to a port whose hash
+  lands on a queue of its worker's own core. Per-queue receive counters, 64 clients, 5 s:
+  1.0 to 2.8 M packets per queue before, 2.4 to 2.6 M after. Median of 3, same binary,
+  placement off then on (an A/B series of its own; the table in the README is a later
+  series of the final binary): 3.03 -> 3.42 M q/s at 8 clients, 5.00 -> 6.68 M at 16, 6.49 ->
+  8.37 M at 32, 6.81 -> 8.26 M at 64, 6.90 -> 8.03 M at 128, 6.50 -> 7.54 M at 256; lost
+  queries per run: up to 5,970 before, none after. Skipped, with sockets bound as before,
+  when the driver does not expose its key, does not hash UDP on ports (ixgbe by default:
+  `ethtool -N <nic> rx-flow-hash udp4 sdfn`), or uses a symmetric hash.
+- **Runs of equal-length queries are one segmented send (UDP GSO).** `sendmmsg` saves the
+  system calls; each datagram still crosses the socket, IP, queueing and driver layers on
+  its own, and that is where the time goes. With `UDP_SEGMENT` a run of consecutive queries
+  of one length is one buffer through those layers, cut into datagrams by the NIC (or by
+  the kernel just before the driver). The datagrams on the wire are unchanged. For runs to
+  exist the templates are grouped by length inside blocks of 4096; `--no-gso` restores one
+  datagram per send in strict corpus order. The first refusal (old kernel, device without
+  checksum offload) switches the thread back to plain sends for good. Median of 3:
+  4.48 -> 5.74 M q/s at 64 clients alone, 7.02 M with the transmit-queue mapping. In open
+  loop the kernel then accepts far more than the link carries (17 M q/s handed over, 5.8 M
+  on the wire) and drops the rest in its transmit queue: an open-loop kernel run therefore
+  reports the NIC's transmit counter next to what the kernel accepted, and says so.
+- **What is not the bottleneck: system calls.** At 4.4 M q/s the 16 workers make 0.40 M
+  system calls per second (22 packets per call), 1.2 M at 256 clients: at most 1.5 % of
+  their time in syscall entry and exit. The rest is the kernel's per-packet work
+  (instructions per cycle 0.55: it waits on memory). An io_uring loop removes the entry
+  cost and nothing else, which is why there is none.
+- **The queue count sets the receive limit.** 8 queues for 16 worker cores: 4.0 M q/s at
+  64 clients whatever else is done; 16 queues: 8.4 M. Changing the count takes the link
+  down (0.4 to 1.2 s measured on an X710, three changes each way), so it is done only on
+  request: `--nic-queues auto` sets one queue per worker core for the run and puts the
+  count back (8.30 / 8.33 / 8.30 M q/s from a NIC left at 8). One trap, measured: an RSS
+  table that was set by hand - `ethtool -X <nic> equal 8`, even `default` at the old count
+  on some drivers - is kept when the count grows, and the new queues receive nothing (16
+  queues, 4.4 M q/s). `--nic-queues` replaces such a table for the run and writes it back;
+  without the flag dnsmark reports it at start-up.
+- For TCP/DoT, `-c` is the number of persistent connections (one async task each), each
+  carrying up to `--max-outstanding` pipelined queries matched by DNS id.
+- For **DoQ** (RFC 9250), `-c` is the number of QUIC connections, each on its own UDP socket
+  and its own driver task, and `--max-outstanding` the number of bidirectional streams a
+  connection carries at a time. One query per stream: the client writes the 2-byte length
+  prefix and the message, closes its side of the stream, and reads the reply on the same
+  stream, so nothing is matched by DNS id and the id is 0 as the RFC asks. A query whose
+  stream fails is an error, a query with no reply within `-t` is a timeout, and the stream is
+  the unit of latency - from just before `open_bi` to the last byte of the reply, which
+  includes the time the server's own stream limit makes a query wait. A query that never got
+  a stream before `-t` ran out is an error rather than a timeout, because the target never saw
+  it; the run reports how many of those there were, and how many queries the end of the run
+  cut short (loss, not timeouts). The queries carry no EDNS0/OPT.
+  The stack is `quinn` over `rustls`, chosen because Runbound serves DoQ with it: measuring a
+  target that runs another QUIC implementation measures part of that implementation too.
+  Nothing of QUIC is reimplemented here, so a change in the datagram layer underneath (the
+  subject of Runbound #399) shows up on the server side only.
 - For AF_XDP, N is **auto-detected** from the NIC and **capped to the NIC-local physical
   cores**: N = min(RX queue count, NIC-local physical core count). Binding one XSK per
   HW queue oversubscribes the few NIC-local cores and collapses throughput (a
@@ -158,19 +246,22 @@ without `--ramp`) skips the RTT sampling for raw maximum offered load.
 **In-flight tracking is per-worker on the kernel path, shared on AF_XDP** — the two
 datapaths reach correctness differently, so their tables differ.
 
-- **UDP path (`transport/udp.rs`) — per-worker by construction.** Each worker binds and
-  **`connect`s its own socket** to the server, so it only ever receives responses to *its
-  own* queries; correctness comes from per-socket isolation, not from a globally-unique id.
-  In closed-loop / latency mode (`--max-outstanding > 0`, the kernel-path default) each
-  worker runs a single thread with a **thread-local**, direct-indexed `Vec<u64>` of 65 536
-  slots (the 16-bit id **is** the slot index — O(1), no collisions) and a local outstanding
-  counter; **no atomics, no `Arc`, nothing shared between workers**. That locality
-  (`#noxdp-perf`) avoids a per-packet cache-line bounce and is what lets the kernel
-  path match dnsperf's saturation throughput. In open-loop flood mode (`--max-outstanding 0`) a
-  worker splits TX and RX into two threads that share a **per-worker** `SharedInFlight` (a
-  65 536-slot `Box<[AtomicU64]>`) so the RX thread can complete what the TX thread sent —
-  still per-worker, not shared across workers. (A kernel `--ramp` stays on the single-thread
-  closed-loop path — its default gate is 32, not 0.) Every worker sweeps its own table (§3, step 4).
+- **UDP path (`transport/udp.rs`) — per-socket by construction.** Each client is a socket
+  **`connect`ed** to the server, so it only ever receives responses to *its own* queries;
+  correctness comes from per-socket isolation, not from a globally-unique id. In closed-loop /
+  latency mode (`--max-outstanding > 0`, the kernel-path default) a worker thread walks its
+  clients; each has a **thread-local**, direct-indexed table of 65 536 slots (the 16-bit id
+  **is** the slot index — O(1), no collisions) and a local outstanding counter; **no atomics,
+  no `Arc`, nothing shared between workers**. Ids are sequential per socket, so pending
+  queries sit in send order inside an id window, and the 10 ms timeout pass walks that window
+  instead of scanning the table. At unlimited rate (`-Q 0`) the gate is refilled with one
+  `sendmmsg` per batch, the batch sharing one timestamp taken just before the syscall; a
+  rate-limited run sends one query per `send(2)`, each with its own timestamp. In open-loop
+  flood mode (`--max-outstanding 0`) a worker splits TX and RX into two threads that share one
+  id sequence and one `SharedInFlight` (a 65 536-slot `Box<[AtomicU64]>`) across the worker's
+  sockets, so the RX thread can complete what the TX thread sent — still per worker, not
+  shared across workers. (A kernel `--ramp` stays on the single-thread closed-loop path — its
+  default gate is 32, not 0.)
 - **AF_XDP path (`transport/xdp/receiver.rs`, `InFlight`) — one shared table, by necessity.**
   A single `Arc`-shared 65 536-slot `Box<[AtomicU64]>` indexed directly by the **global
   16-bit DNS id** (ids are allocated in disjoint per-worker ranges, so globally unique; §6),
@@ -192,7 +283,9 @@ keeps only the fast ones. A query that gets **no** response (a *timeout*) is a d
 thing: it is a **loss**, not a completion and not a latency sample. The 10 ms sweep and
 the end-of-run drain mark such queries as timeouts (`inc_timeout`); they move into
 `queries_lost`, never into `queries_completed` or the latency histogram. This keeps three counters clean: `queries_completed` = real responses,
-`queries_lost` = timeouts + send errors, and `sent == completed + lost` exactly.
+`queries_lost` = `sent - completed`, and `sent == completed + lost` exactly: over the
+measurement window a closed loop counts as sent the queries that were in flight when the window
+opened (their replies are counted in it), so the identity also holds across the warm-up.
 
 **Outstanding depth** (mean and max concurrent in-flight) is sampled on the **AF_XDP path**
 only (`stats.record_inflight`, `transport/xdp/receiver.rs`) and reported in JSON. On the
@@ -213,14 +306,15 @@ Two independent limits shape the send side:
   send, and the outstanding gate bounds the burst regardless (`closed_loop_unified`,
   `udp.rs`).
 - **Outstanding** — a closed-loop window bounded by `--max-outstanding` (kernel-UDP
-  default 100). On the **kernel** path each worker bounds its **own** in-flight with a
+  default 100 per client, reduced past 32 clients so that the total in flight stays at
+  3,200: throughput and generator-side loss follow the total, not the client count - #25). On the **kernel** path each worker bounds its **own** in-flight with a
   purely local counter — a per-worker window, no shared atomic. On the **AF_XDP** path the
   workers share one `global_in_flight` atomic, so there `--max-outstanding` is a **global**
   cap. In firehose mode (`--max-outstanding 0`) the gate is off on both.
 
-  > **On the kernel path, `--max-outstanding` is PER WORKER, not a global cap.** dnsperf's
-  > `-q` is a **total** outstanding cap; dnsmark's kernel-path value is multiplied by the
-  > worker count (`-c`). To reproduce a dnsperf `-q N` run, set `--max-outstanding N/clients`
+  > **On the kernel path, `--max-outstanding` is PER CLIENT (per socket), not a global cap.**
+  > dnsperf's `-q` is a **total** outstanding cap; dnsmark's kernel-path value is multiplied
+  > by the client count (`-c`). To reproduce a dnsperf `-q N` run, set `--max-outstanding N/clients`
   > (a swept, bounded closed-loop then reads the same served rate on both tools; see
   > `docs/cross-validation-dnsperf.md`). Setting `--max-outstanding` far above the queue depth
   > over-fills the queue and *lowers* goodput at higher latency — the expected closed-loop
@@ -285,6 +379,17 @@ blur.
 > false-saturate on the first step; its SLO genuinely trips at the wire ceiling. The
 > bisection is additionally capped at `MAX_BISECT` iterations so a noisy served signal always
 > terminates on the tightest bracket found.
+
+> **Termination is structural, not probabilistic.** Every Bisect-phase step sets `lo` or `hi`
+> to the just-tested midpoint, so the bracket width exactly halves each step *regardless of
+> whether that step's `offer_ok`/`latency_ok` reading was itself noisy* — a wrong reading
+> only changes which side of the true knee the bracket ends up biased toward, never whether
+> it narrows. So the whole DSD is hard-bounded at `(MAX_DOUBLINGS + MAX_BISECT) × 5 s ≈ 170 s`
+> worst case and cannot hang; a run that looks like it's "not converging" (the offered target
+> jumping both up and down step to step, which is bisection probing the midpoint — expected,
+> not a runaway) is either still within that bound, or points at a noisy *generator-side*
+> served-throughput signal degrading bracket *accuracy* (see the CPU governor guard above and
+> the attribution paragraph below), not a broken search.
 
 > **The SLO is auto-calculated from the latency floor — never hardcoded.**
 > A fixed 1 ms is wrong the moment the baseline RTT exceeds it (two switches + a router, or
@@ -423,20 +528,22 @@ Operational hardening (so a benchmark is repeatable without a setup ritual):
 - **Auto warm-up.** The first seconds of a run (default 5 s, `DNSMARK_WARMUP`)
   are excluded from the measurement window, so XSK bind, ring fill and NIC ramp do not
   pollute the reported steady-state rate (`engine/mod.rs`).
-- **CPU governor guard.** With `--xdp`, every CPU is pinned to the
-  `performance` governor for the run and restored on exit (`governor.rs`) — DVFS is the
-  #1 benchmark confounder.
+- **CPU governor guard.** Every run — kernel-UDP and `--xdp` alike — pins every
+  CPU to the `performance` governor for the run and restores it on exit
+  (`governor.rs`) — DVFS is the #1 benchmark confounder on any transport, not just the
+  XDP fast path, so the guard isn't scoped to `--xdp`. Best-effort: it no-ops silently
+  without root/`cpufreq`.
 - **Huge-page UMEM.** The UMEM is backed by 2 MiB huge pages when available,
   with a 4 KiB fallback (`transport/xdp/umem.rs`) — fewer dTLB misses at multi-Mpps.
-- **802.1Q VLAN — experimental.** `DNSMARK_VLAN=<vid>` bakes one 802.1Q tag
-  into the frame template (the hot path stays copy+patch), an optional tag is skipped
-  on RX, and the AF_XDP socket binds the **physical parent** of a VLAN sub-interface
-  (AF_XDP zero-copy cannot bind a sub-interface) while reading src IP/MAC from the
-  sub-interface; the wire-truth PHY counter also resolves to the parent
-  (`transport/xdp/frame.rs`). The frame layout is unit-tested against the 802.1Q wire
-  spec and a resolver round trip over a tagged VLAN is proven end-to-end, but tagged
-  generation has not been rate-tested (no zero-copy-capable NIC was available). I
-  cannot confirm tagged generation at line rate.
+- **802.1Q VLAN.** A target behind a VLAN sub-interface is handled automatically: the
+  802.1Q id is read from the sub-interface (`DNSMARK_VLAN=<vid>` overrides it), one tag is
+  baked into the frame template (the hot path stays copy+patch), and the AF_XDP socket binds
+  the **physical parent** (AF_XDP zero-copy cannot bind a sub-interface) while the source
+  IP/MAC come from the sub-interface. On RX both the XDP program and the parser accept a
+  tagged or an untagged reply (rx-vlan-offload off or on). Measured at 100,000 q/s on an X710
+  with the offload on and off (all but 6-7 of 300,000 queries completed), and at line rate
+  against an AF_XDP target: 10.83 M q/s tagged on the wire (11.22 M untagged), 9.81 M q/s
+  answered and completed either way.
 
 On an Intel X520 (82599) this saturates a 10 GbE link; see
 [benchmarking.md](benchmarking.md) for the throughput methodology (measured at NIC
@@ -600,7 +707,7 @@ Every run produces the same underlying measurements, exposed through four output
 **JSON is the complete reference output**; the TUI and CSV are partial views (the TUI omits
 min/avg/max, the NIC-rate lines and the line-rate verdict; the CSV omits the send / NIC-rx /
 wire rates, the line-rate line and the in-flight depth). The plain-text report (header
-`DNS Performance Testing Tool — dnsmark 1.0.0`) prints the parameters, then the
+`DNS Performance Testing Tool — dnsmark 1.0.2`) prints the parameters, then the
 statistics (queries sent/completed/lost + response-code breakdown), then the throughput
 block in this fixed order:
 
@@ -651,7 +758,7 @@ Within SLO / Knee bracket (§5b) is the throughput answer instead.
 - **AF_XDP needs a physical NIC.** It cannot bind a bond/bridge/veth; it requires
   `CAP_NET_RAW`/`CAP_BPF` (or root) and flow control disabled on the sender to reach line
   rate (see benchmarking.md). A VLAN sub-interface is handled by binding its physical
-  parent and injecting the tag (`DNSMARK_VLAN`, experimental — see §6).
+  parent and injecting the tag (automatic; `DNSMARK_VLAN` overrides — see §6).
 
 ### Known caveats (write them down rather than hide them)
 
@@ -677,36 +784,50 @@ Within SLO / Knee bracket (§5b) is the throughput answer instead.
   slow ones are losses, reported in `queries_lost`), but it means **p99 in flood must be
   read together with loss%** — and for any latency figure you should use a controlled rate,
   where there is no reuse and loss ≈ 0.
-- **`--compare` shares one async runtime.** The two servers run as concurrent tasks in
-  the same runtime, so a side-by-side compare is fair at controlled rates but not a clean
-  isolation at saturation (the tasks contend for the runtime). For saturation
-  comparisons, run each server separately on the same rig.
+- **`--compare` runs both sides at once.** Each side gets half of the usable cores, and
+  with `--xdp` half of the NIC-local cores when both NICs sit on the same NUMA node. On the
+  kernel path the two sides still share the softirq work of both NICs, so each side reads
+  lower than the same target measured alone (X710 pair on one node: 1.2 to 1.6 M q/s per
+  side against 2.1 M alone on the same 8 threads). For saturation figures, run each server
+  separately on the same rig. `--compare --json` prints one document, `primary` and
+  `secondary`.
 - **`--ramp` steps are short windows.** The dichotomic phase (§5b) narrows the bracket
   to within 5 %, so the coarse-resolution caveat of a pure doubling ramp no longer
   applies — but each step's verdict is the p50-vs-SLO test over that step's own 4 s
   paced window, so an effect slower than a step (cache pollution, thermal throttling)
   can pass a step it would fail at steady state. Confirm a published figure with a
   fixed-rate run at the reported maximum.
-- **IPv6 targets skip NUMA pinning.** NUMA-local pinning is derived from the IPv4 route
-  (`/proc/net/route`), so **any** IPv6 target — not only under `--xdp` — skips it and warns
-  once; workers still run, just without NUMA pinning.
+- **IPv6 targets: kernel transports only, and without NIC placement.** Kernel UDP, TCP and
+  DoT reach an IPv6 target; `--xdp` builds IPv4 frames and refuses one. The interface lookup
+  reads the IPv4 route table, so for an IPv6 target the NUMA confinement, the interrupt
+  placement and the NIC counters are skipped (a warning says so once).
 - **The XDP capability probe is advisory.** A successful `AF_XDP` socket open means the
   kernel supports the family, not that attach will succeed (containers, missing BPF
-  privileges, virtual interfaces). dnsmark falls back if attach fails; treat the
-  capability flag as a hint, not a guarantee.
+  privileges, virtual interfaces). If the attach fails, an `--xdp` run stops with the error
+  (there is no fallback to the kernel path); treat the capability flag as a hint.
 - **Multi-NIC aggregate percentiles.** With several NICs (`-s` repeated), the aggregate
   latency percentiles are the **worst NIC's** value, not a true cross-NIC percentile —
   percentiles cannot be averaged. This is conservative and *surfaces* a slow NIC rather
   than hiding it behind a weighted average; use `--nic-stats` for per-NIC percentiles.
   (Aggregate throughput, mean, min and max are exact.)
-- **`--wire-latency` reports software/driver stamps.** The mode requests kernel
-  `SO_TIMESTAMPING` but the raw-hardware path is not currently wired through
-  (`transport/wire_latency.rs` reports the software/driver stamp); the round-trip still
-  excludes the tool's userspace overhead, but it is not a NIC-hardware timestamp.
-- **Test scope.** Unit tests cover wire assembly, flood-mode eviction, the ramp and
-  multi-NIC aggregation; the integration tests (`tests/integration.rs`) require a live DNS
-  server and are `#[ignore]` by default. DoT/TCP transports and the XDP loader/UMEM/socket
-  layer have no unit coverage — validate those on real hardware.
+- **`--wire-latency` uses the stamps the driver gives.** A round trip is computed between two
+  stamps of the same clock: raw hardware when the NIC stamps both directions, software
+  (driver-level) otherwise - i40e hardware-stamps PTP only, so on X710 it is software. The
+  output says which. Each reply is paired with its own query by DNS id; late replies are
+  discarded and counted.
+- **AF_XDP receives replies from port 53 only** (the XDP program filters on it): `--xdp` with
+  another `-p` is refused.
+- **After an AF_XDP run dnsmark waits for the link.** Detaching restarts the NIC's queues
+  and for 0.1 to 0.5 s the target cannot be reached over kernel UDP; dnsmark probes it and
+  returns once it answers (up to 1.5 s), so that a command chained behind starts on a
+  working link.
+- **Test scope.** Unit tests cover wire assembly, flood-mode eviction, the ramp, multi-NIC
+  aggregation, the stream (TCP/DoT) reply matching and the wire-latency pairing. The
+  integration tests (`tests/integration.rs`) need a live DNS server and are `#[ignore]` by
+  default: `DNSMARK_TEST_SERVER=<ip> cargo test --test integration -- --ignored
+  --test-threads 1` (`DNSMARK_TEST_SERVER2` for the multi-NIC test, `DNSMARK_BIN` to run a
+  binary built elsewhere). The XDP loader/UMEM/socket layer has no unit coverage - validate
+  it on real hardware.
 
 ---
 

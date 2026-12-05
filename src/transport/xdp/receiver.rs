@@ -1,27 +1,23 @@
-// XDP receive path for dnsmark.
+// AF_XDP datapath of dnsmark.
 //
-// Architecture:
-//   - N sender OS threads: each owns a regular UDP socket, sends DNS queries,
-//     records timestamps in a SHARED in_flight map keyed by a global DNS ID.
-//   - 1 XDP receiver OS thread: reads raw Ethernet frames from AF_XDP rings,
-//     parses Eth/IP/UDP/DNS headers, matches DNS IDs in the shared in_flight
-//     map, and records RTTs in the shared StatsCollector.
+// One worker thread per NIC queue, pinned to a NIC-local physical core, owns that queue's
+// AF_XDP socket: it writes the query frames straight into the UMEM, submits them on the TX
+// ring, and reads the replies from the RX ring.
 //
-// The XDP eBPF program intercepts UDP packets with src_port=53 (DNS responses)
-// at the NIC driver level and redirects them into the AF_XDP ring buffer,
-// bypassing the kernel network stack entirely.
+// The XDP eBPF program intercepts UDP packets with src_port=53 (DNS responses) at the NIC
+// driver level and redirects them into the AF_XDP ring, bypassing the kernel network stack.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     OnceLock, Arc,
 };
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::dns::{build_query, parse_response};
-use crate::query::{QuerySource, WireQueryPool, MAX_QUERY};
+use crate::dns::parse_response;
+use crate::query::WireQueryPool;
 use crate::stats::StatsCollector;
 
 use super::frame::{self, FrameHeader};
@@ -52,6 +48,12 @@ const PROTO_UDP:   u8 = 17;
 // packet (the contention that collapsed throughput). Each slot is an AtomicU64
 // holding the send time in ns since `base` (0 = free). Senders store, the
 // receiver swaps-to-0 and computes the RTT — fully lock-free, no per-packet lock.
+/// Low 48 bits of a sample slot: nanoseconds since `base` (78 hours); the rest is the port.
+const SAMPLE_TIME: u64 = (1 << 48) - 1;
+/// How long an open-loop latency sample waits for its reply: the longest RTT a ramp records
+/// (the kernel flood path has the same 200 ms horizon).
+const SAMPLE_HORIZON_NS: u64 = 200_000_000;
+
 pub struct InFlight {
     base:  Instant,
     slots: Box<[AtomicU64]>, // len = 65536
@@ -62,10 +64,43 @@ impl InFlight {
         let slots = (0..65536).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
         InFlight { base: Instant::now(), slots }
     }
+    /// Record `id` as sent now. Returns true when the slot still held an unanswered query:
+    /// the id space wrapped onto it before its reply or its timeout. That query is gone from
+    /// the table, so the caller must account for it (a loss, and one in-flight slot freed) —
+    /// otherwise the closed-loop gate shrinks by one for every loss until TX stalls.
     #[inline]
-    pub fn insert(&self, id: u16) {
+    pub fn insert(&self, id: u16) -> bool {
         let t = (self.base.elapsed().as_nanos() as u64).max(1); // never 0 when occupied
-        self.slots[id as usize].store(t, Ordering::Relaxed);
+        self.slots[id as usize].swap(t, Ordering::Relaxed) != 0
+    }
+    /// Latency sample of an open-loop run: `id` was sent now, from source port `sport`.
+    /// A worker reuses an id every `65536 / workers` queries - every 4 ms at 1 M q/s - so
+    /// the id alone does not say which query a reply answers: a reply slower than that
+    /// period was timed against a later query (its RTT came out as RTT modulo the period,
+    /// right where a ramp needs to see latency rise). The slot therefore also holds the
+    /// source port: a reply is timed against the query it answers, or not at all.
+    #[inline]
+    pub fn insert_sample(&self, id: u16, sport: u16) {
+        let slot = &self.slots[id as usize];
+        let t = (self.base.elapsed().as_nanos() as u64 & SAMPLE_TIME).max(1);
+        // A sample still waiting for its reply is kept, up to SAMPLE_HORIZON: replacing it
+        // would drop every reply slower than the id-reuse period from the histogram, and
+        // those are the ones a saturation ramp is looking for. Past the horizon the query is
+        // taken for lost and the slot is reused.
+        let held = slot.load(Ordering::Relaxed);
+        if held != 0 && t.saturating_sub(held & SAMPLE_TIME) < SAMPLE_HORIZON_NS { return; }
+        slot.store(t | (sport as u64) << 48, Ordering::Relaxed);
+    }
+    /// The RTT in microseconds of the sample `id` sent from `sport`, if that is the one the
+    /// slot holds.
+    #[inline]
+    pub fn take_sample(&self, id: u16, sport: u16) -> Option<u64> {
+        let slot = &self.slots[id as usize];
+        let v = slot.load(Ordering::Relaxed);
+        if v == 0 || (v >> 48) as u16 != sport { return None; }
+        slot.compare_exchange(v, 0, Ordering::Relaxed, Ordering::Relaxed).ok()?;
+        let now = self.base.elapsed().as_nanos() as u64 & SAMPLE_TIME;
+        Some(now.saturating_sub(v & SAMPLE_TIME) / 1000)
     }
     /// Mark `id` received; returns RTT in microseconds if it was outstanding.
     #[inline]
@@ -106,32 +141,6 @@ impl InFlight {
     }
 }
 
-// ── XDP TX state ─────────────────────────────────────────────────────────
-
-/// Per-NIC-queue TX state shared by sender workers assigned to that queue.
-/// Sender workers write Ethernet frames into UMEM and submit to the TX ring.
-pub struct XdpTxState {
-    pub fd:   i32,
-    pub tx:   Mutex<super::umem::DescRing>,
-    pub comp: Mutex<super::umem::AddrRing>,
-    pub pool: Mutex<Vec<u64>>,
-    pub hdr:  FrameHeader,
-    pub sa:   SockaddrXdp,
-    pub area: *mut u8,
-}
-unsafe impl Send for XdpTxState {}
-unsafe impl Sync for XdpTxState {}
-
-/// Set once during `start_xdp_receive_path` for all queues.
-/// Sender workers index into this by `worker_id % len`.
-static XDP_TX_STATES: OnceLock<Vec<Arc<XdpTxState>>> = OnceLock::new();
-
-/// True when the unified (RX+TX in one thread per queue) workers are running.
-/// In that mode the engine's sender tasks become no-ops — the unified worker
-/// owns its queue's whole socket, so there is no thread split and no Mutex on
-/// the rings (the HT-contending 2-thread-per-queue model is what capped scaling
-/// to the 8 NIC-local physical cores). This is the Runbound worker model.
-static XDP_UNIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // Per-NUMA-node core cursors (#15-P2 multi-NIC fix). Each NIC pins to ITS OWN node's
 // local cores starting at 0, so dual fibre on two nodes (X710@node1 + X520@node0) uses
 // each node's local cores INDEPENDENTLY — the old single global cursor pushed the 2nd
@@ -149,8 +158,14 @@ pub struct UnifiedCfg {
     pub wire_pool:       Arc<WireQueryPool>,
     pub qps_per_worker:  Arc<AtomicU64>,
     pub max_outstanding: usize,
-    pub total_qps:       u64,   // used to recalibrate per-worker rate after spawn
+    /// NIC of every AF_XDP stack of this run (multi-NIC, --compare), this one included.
+    pub run_ifaces:      Vec<String>,
     pub ramp:            bool,  // ramp mode → sample RTTs in firehose for the p50 SLO gate
+    /// `-q`: the start-up notes of the datapath are not printed.
+    pub quiet:           bool,
+    /// `--verify`: checks every reply's question section against the names this run
+    /// sent. `None` leaves the RX path exactly as it was.
+    pub verifier:        Option<Arc<crate::verify::ReplyVerifier>>,
 }
 // Per-interface unified configs. Multi-NIC runs one engine::run per NIC, each with its
 // OWN qps_per_worker (its own ramp controller); a single global config made both NICs'
@@ -159,9 +174,8 @@ pub struct UnifiedCfg {
 static UNIFIED_CFGS: OnceLock<Mutex<std::collections::HashMap<String, Arc<UnifiedCfg>>>> =
     OnceLock::new();
 
-/// Called by the engine (per NIC) before `start_xdp_receive_path` to enable the unified
-/// (RX+TX, one thread per queue/core) datapath for `iface`. Without it, the legacy split
-/// sender/receiver path is used.
+/// Called by the engine (per NIC) before `start_xdp_receive_path`: what the workers of
+/// `iface` (RX+TX, one thread per queue/core) send and at which rate.
 pub fn set_unified_cfg(iface: String, cfg: UnifiedCfg) {
     UNIFIED_CFGS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
         .lock().insert(iface, Arc::new(cfg));
@@ -174,6 +188,25 @@ fn unified_cfg_for(iface: &str) -> Option<Arc<UnifiedCfg>> {
     if let Some(c) = m.get(iface) { return Some(c.clone()); }
     if m.len() == 1 { return m.values().next().cloned(); }
     None
+}
+
+/// Sums the verify counts of every interface of this run. Each NIC has its own pool,
+/// its own nonce and therefore its own verifier; a run with `--verify` off returns
+/// zeroes.
+pub fn verify_counts_all() -> crate::verify::VerifyCounts {
+    let mut total = crate::verify::VerifyCounts::default();
+    let Some(m) = UNIFIED_CFGS.get() else { return total };
+    for cfg in m.lock().values() {
+        if let Some(v) = cfg.verifier.as_ref() {
+            let c = v.counts();
+            total.checked += c.checked;
+            total.foreign_nonce += c.foreign_nonce;
+            total.duplicate += c.duplicate;
+            total.out_of_range += c.out_of_range;
+            total.unparsable += c.unparsable;
+        }
+    }
+    total
 }
 
 const TX_BATCH: usize = 64;
@@ -191,6 +224,7 @@ fn xdp_unified_worker(
     stats:            Arc<StatsCollector>,
     shutdown:         Arc<AtomicBool>,
     qps_per_worker:   Arc<AtomicU64>,
+    rate_shares:      usize,
     worker_id:        usize,
     num_workers:      usize,
     max_outstanding:  usize,
@@ -199,6 +233,7 @@ fn xdp_unified_worker(
     global_in_flight: Arc<AtomicUsize>,
     firehose:         bool,
     track_latency:    bool,
+    verifier:         Option<Arc<crate::verify::ReplyVerifier>>,
 ) {
     // 1/64 of ids are latency-sampled in ramp/firehose (enough for percentiles, cheap).
     const LAT_SAMPLE_MASK: u16 = 0x3F;
@@ -215,13 +250,9 @@ fn xdp_unified_worker(
     // (shared atomic) carries the max_outstanding backpressure; in firehose (max_outstanding
     // == 0) it is never touched, so the TX hot path keeps zero shared per-packet state.
     let mut id_ctr:   usize = 0;
-    let mut tmpl_idx: usize = worker_id;
+    let mut tmpl_idx: usize = wire_pool.new_cursor(worker_id);
     const FLUSH_N: usize = 1024;
-    let mut local_egress:      usize = 0;
-    let mut _local_submitted: usize = 0;
-    // Reliable "sent" = descriptors SUBMITTED to the TX ring (what actually goes on
-    // the wire). The completion-ring count under-reports under load (the comp ring
-    // overflows/lags at multi-Mpps), so we count enq, flushed in batches (low CPU).
+    // "sent" = descriptors submitted to the TX ring, flushed to the collector in batches.
     let mut sub_acc: usize = 0;
     // stall detection (egress vs submitted)
     let mut stall_sub:    usize = 0;
@@ -229,17 +260,20 @@ fn xdp_unified_worker(
     let mut stall_warned: bool  = false;
     let mut stall_window  = std::time::Instant::now();
 
-    // #flow-spread: cycle the UDP source port over a WIDE range so the SERVER's RSS fans
-    // queries across ALL its RX queues. A fixed port-per-worker emitted only `nworkers` (12)
-    // distinct flows, collapsing the receiver onto ~6 queues at ~2.4M. Response matching is
-    // now by global DNS id (GLOBAL_INFLIGHT), so a reply may return on any of our bound queues
-    // and still match. Per-worker phase offset so workers do not emit the same port in lockstep.
+    // Cycle the UDP source port over a wide range so that the SERVER's RSS spreads the queries
+    // over all its RX queues (a fixed port per worker gave as many flows as workers, and the
+    // receiver collapsed onto a few queues). A reply is matched by DNS id in the shared
+    // in-flight table, so it may come back on any of our queues.
     const SPORT_BASE: u16 = 10000;
-    const SPORT_SPREAD: usize = 2048;
+    // A prime, so that the pair (DNS id, source port) of a worker - both advance by one per
+    // query - only repeats after id_span x 2039 queries: the latency sample below is keyed on
+    // that pair.
+    const SPORT_SPREAD: usize = 2039;
     let mut sport_ctr: usize = worker_id.wrapping_mul(257);
 
     let mut descs:    Vec<XdpDesc> = Vec::with_capacity(TX_BATCH);
     let mut ids_to_register: Vec<u16> = Vec::with_capacity(TX_BATCH);
+    let mut sports_to_register: Vec<u16> = Vec::with_capacity(TX_BATCH);
     let mut rx_addrs: Vec<u64>     = Vec::with_capacity(2048);
     let mut last_timeout = Instant::now();
 
@@ -258,19 +292,29 @@ fn xdp_unified_worker(
     // "1 packet when due" cadence collapsed to the loop's iteration rate).
     let mut tokens: f64 = 0.0;
     let mut last_refill = Instant::now();
+    // Closed loop, run over: stop sending, keep receiving until what is in flight has come
+    // back or the grace period ends - as the kernel transport does. Breaking at once counted
+    // every query still in flight as a timeout.
+    let mut drain_until: Option<Instant> = None;
+    // Iterations in a row with nothing submitted and nothing completed (see the kick below).
+    let mut idle_spins: u32 = 0;
 
     loop {
-        if shutdown.load(Ordering::Relaxed) { break; }
+        let mut draining = false;
+        if shutdown.load(Ordering::Relaxed) {
+            if firehose { break; }
+            let now = Instant::now();
+            let until = *drain_until.get_or_insert(now + timeout_dur.min(Duration::from_secs(1)));
+            if now >= until || global_in_flight.load(Ordering::Relaxed) == 0 { break; }
+            draining = true;
+        }
 
-        // 1) Reclaim TX completions → recycle frames to the local pool.
         // 1) Reclaim TX completions → recycle frames; count EGRESS (DMA done).
         let done = sock.umem.comp.dequeue_all();
-        if !done.is_empty() {
-            let n = done.len();
+        let done_now = done.len();
+        if done_now > 0 {
             sock.tx_pool.extend_from_slice(&done);
-            local_egress += n;
-            stall_egr    += n;
-            if local_egress >= FLUSH_N { local_egress = 0; }
+            stall_egr += done_now;
         }
         // stall detection: every 2 s, warn if egress << submitted
         if stall_window.elapsed().as_secs() >= 2 {
@@ -279,17 +323,17 @@ fn xdp_unified_worker(
                 eprintln!(
                     "\x1b[33m[dnsmark] WARN: XDP TX stalling — {} submitted, \
                     {} egressed ({}% not transmitted). \
-                    Reset NIC: modprobe -r ixgbe && modprobe ixgbe\x1b[0m",
+                    Reload the NIC driver: it does not recover by itself.\x1b[0m",
                     stall_sub, stall_egr, pct
                 );
                 stall_warned = true;
             }
             if worker_id == 0 {
                 if let Some(st) = super::socket::read_xsk_statistics(fd) {
-                    eprintln!(
-                        "\x1b[36m[dnsmark] XSK q0: tx_invalid_descs={} tx_ring_empty={} \
+                    tracing::debug!(
+                        "XSK q0: tx_invalid_descs={} tx_ring_empty={} \
                          rx_dropped={} rx_invalid={} rx_fill_empty={} rx_ring_full={} \
-                         | submitted_2s={} completed_2s={}\x1b[0m",
+                         | submitted_2s={} completed_2s={}",
                         st.tx_invalid_descs, st.tx_ring_empty_descs,
                         st.rx_dropped, st.rx_invalid_descs,
                         st.rx_fill_ring_empty_descs, st.rx_ring_full,
@@ -305,25 +349,40 @@ fn xdp_unified_worker(
         let qps = qps_per_worker.load(Ordering::Relaxed);
         let mut headroom = if qps > 0 {
             let now = Instant::now();
-            tokens = (tokens + now.duration_since(last_refill).as_secs_f64() * qps as f64)
+            tokens = (tokens + now.duration_since(last_refill).as_secs_f64() * qps as f64 / rate_shares as f64)
                 .min(TX_BATCH as f64);
             last_refill = now;
-            let n = tokens.floor();
-            tokens -= n;
-            n as usize
+            // Spent below, by what was actually submitted: a pass that could send nothing
+            // (window full, TX ring full, no free frame) used to lose its tokens, and -Q
+            // undershot without a trace.
+            tokens.floor() as usize
         } else {
             TX_BATCH
         };
-        if max_outstanding > 0 {
-            headroom = headroom.min(
-                max_outstanding.saturating_sub(global_in_flight.load(Ordering::Relaxed))
-            );
+        if draining { headroom = 0; }
+        // The window is shared by every worker: reserve this batch's share of it atomically.
+        // Reading the counter, sending, then adding let 16 workers each see the same room and
+        // each fill it (up to 1,024 in flight for a window of 100).
+        let mut reserved = 0usize;
+        if max_outstanding > 0 && headroom > 0 {
+            let mut cur = global_in_flight.load(Ordering::Relaxed);
+            loop {
+                let room = max_outstanding.saturating_sub(cur).min(headroom);
+                if room == 0 { break; }
+                match global_in_flight.compare_exchange_weak(cur, cur + room, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => { reserved = room; break; }
+                    Err(seen) => cur = seen,
+                }
+            }
+            headroom = reserved;
         }
+        let mut submitted = 0usize;
 
         // 3) TX a batch straight into UMEM (one SIMD copy, one produce_tx, one kick).
         if headroom > 0 {
             descs.clear();
             ids_to_register.clear();
+            sports_to_register.clear();
             let take = headroom.min(sock.tx_pool.len());
             for _ in 0..take {
                 if let Some(addr) = sock.tx_pool.pop() {
@@ -341,10 +400,12 @@ fn xdp_unified_worker(
                     hdr.set_src_port(buf, sport);
                     descs.push(XdpDesc { addr, len: total as u32, options: 0 });
                     ids_to_register.push(id);
+                    sports_to_register.push(sport);
                 }
             }
             if !descs.is_empty() {
                 let enq = sock.tx.produce_tx(&descs);
+                submitted = enq;
                 if enq < descs.len() {
                     for d in &descs[enq..] { sock.tx_pool.push(d.addr); }
                 }
@@ -368,25 +429,60 @@ fn xdp_unified_worker(
                     // packet (throughput is still counted per-queue on RX). Pure flood
                     // (firehose, no ramp): register nothing — responses are counted, not matched.
                     if !firehose {
+                        let mut evicted = 0usize;
                         for &id in ids_to_register.iter().take(enq) {
-                            in_flight.insert(id);
+                            if in_flight.insert(id) { evicted += 1; }
+                        }
+                        if evicted > 0 && max_outstanding > 0 {
+                            // Ids reused while still pending: those queries are lost.
+                            crate::transport::atomic_saturating_sub(&global_in_flight, evicted);
+                            for _ in 0..evicted { stats.inc_timeout(); }
                         }
                         if max_outstanding > 0 {
-                            let cur = global_in_flight.fetch_add(enq, Ordering::Relaxed) + enq;
-                            stats.record_inflight(cur);
+                            stats.record_inflight(global_in_flight.load(Ordering::Relaxed));
                         }
                     } else if track_latency {
-                        for &id in ids_to_register.iter().take(enq) {
-                            if id & LAT_SAMPLE_MASK == 0 { in_flight.insert(id); }
+                        for (&id, &sport) in ids_to_register.iter().zip(&sports_to_register).take(enq) {
+                            if id & LAT_SAMPLE_MASK == 0 { in_flight.insert_sample(id, sport); }
                         }
                     }
-                    _local_submitted += enq;
                     stall_sub       += enq;
                     sub_acc += enq;
-                    if sub_acc >= FLUSH_N { stats.inc_sent_n(sub_acc); sub_acc = 0; }
+                    // Closed loop: counted at once, like its replies - a batch of up to 1,023
+                    // sends per worker flushed across the opening of the window showed up as
+                    // that many queries lost. Open loop: in batches, the rate is the point.
+                    if !firehose || sub_acc >= FLUSH_N { stats.inc_sent_n(sub_acc); sub_acc = 0; }
                     // backpressure gate only — NOT stats.sent
                 }
             }
+        }
+
+        if qps > 0 { tokens -= submitted as f64; }
+        // What was reserved in the window and not submitted goes back to it.
+        if reserved > submitted {
+            crate::transport::atomic_saturating_sub(&global_in_flight, reserved - submitted);
+        }
+        // Nothing submitted and nothing completed for a while, with descriptors still in the
+        // TX ring: in copy mode the kernel only transmits inside sendto(), and the only kick
+        // was the one that follows a successful submit - a ring left full by a refused kick
+        // was never drained again.
+        if submitted == 0 && done_now == 0 {
+            idle_spins += 1;
+            if idle_spins >= 4096 {
+                idle_spins = 0;
+                if sock.tx.pending() > 0 {
+                    // SAFETY: zero-length sendto on this worker's own socket: the TX wake-up.
+                    unsafe {
+                        libc::sendto(
+                            fd, std::ptr::null(), 0, libc::MSG_DONTWAIT,
+                            &sa as *const SockaddrXdp as *const libc::sockaddr,
+                            std::mem::size_of::<SockaddrXdp>() as libc::socklen_t,
+                        );
+                    }
+                }
+            }
+        } else {
+            idle_spins = 0;
         }
 
         // 4) Drain RX responses → count (firehose) or match (closed-loop) → refill fill ring.
@@ -396,14 +492,19 @@ fn xdp_unified_worker(
             let mut completed = 0usize;
             for desc in &rxds {
                 let frame = unsafe { sock.umem.frame(desc.addr, desc.len as usize) };
-                if let Some((id, rcode)) = parse_dns_from_frame(frame) {
+                if let Some((id, rcode, dport, dns_off)) = parse_dns_from_frame(frame) {
+                    // `--verify` only: one decode and one bit per reply, so the default
+                    // path is byte for byte what it was.
+                    if let Some(v) = verifier.as_ref() {
+                        v.observe(&frame[dns_off..]);
+                    }
                     if firehose {
                         // Count by rcode, no match: this queue's share of the server's replies.
                         match rcode { 0 => rc_no+=1, 3 => rc_nx+=1, 2 => rc_sf+=1, 5 => rc_rf+=1, _ => rc_ot+=1 }
                         rc_acc += 1;
                         // Ramp: record the 1/64-sampled RTTs so the p50 SLO gate has data.
                         if track_latency && id & LAT_SAMPLE_MASK == 0 {
-                            if let Some(rtt_us) = in_flight.take(id) { stats.record_latency_us(rtt_us); }
+                            if let Some(rtt_us) = in_flight.take_sample(id, dport) { stats.record_latency_us(rtt_us); }
                         }
                     } else if let Some(rtt_us) = in_flight.take(id) {
                         stats.record_response(rcode, rtt_us); completed += 1;
@@ -418,8 +519,7 @@ fn xdp_unified_worker(
                     rc_no=0; rc_nx=0; rc_sf=0; rc_rf=0; rc_ot=0; rc_acc=0;
                 }
             } else if completed > 0 && max_outstanding > 0 {
-                global_in_flight.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
-                    |x| Some(x.saturating_sub(completed))).ok();
+                crate::transport::atomic_saturating_sub(&global_in_flight, completed);
             }
         } else if sock.umem.fill.needs_wakeup() {
             unsafe {
@@ -434,16 +534,19 @@ fn xdp_unified_worker(
         // holds real response latencies only — slow responses still count (default
         // timeout is 3 s), genuine timeouts do not pollute the latency distribution.
         // Shared table: only worker 0 sweeps it (one scan, no double-counting across workers).
-        let now = Instant::now();
-        if worker_id == 0 && now.duration_since(last_timeout) >= Duration::from_millis(10) {
+        // Closed loop only: an open loop keeps no record of what it sent (a ramp keeps latency
+        // samples, which are not a loss count: they used to be reported as timeouts). The
+        // clock is read inside the branch: every other worker, and every firehose run, paid a
+        // clock_gettime per loop pass for a value nothing read.
+        let now = if worker_id == 0 && !firehose { Instant::now() } else { last_timeout };
+        if worker_id == 0 && !firehose && now.duration_since(last_timeout) >= Duration::from_millis(10) {
             let expired = in_flight.sweep_expired(timeout_dur);
             if expired > 0 {
                 for _ in 0..expired {
                     stats.inc_timeout();
                 }
                 if max_outstanding > 0 {
-                    global_in_flight.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
-                        |x| Some(x.saturating_sub(expired))).ok();
+                    crate::transport::atomic_saturating_sub(&global_in_flight, expired);
                 }
             }
             last_timeout = now;
@@ -451,7 +554,7 @@ fn xdp_unified_worker(
     }
     // End-of-run: queries still in flight never got a response → losses.
     // Only worker 0 drains the SHARED table (others would find it already empty).
-    if worker_id == 0 {
+    if worker_id == 0 && !firehose {
         let remaining = in_flight.drain_all();
         for _ in 0..remaining {
             stats.inc_timeout();
@@ -466,7 +569,44 @@ fn xdp_unified_worker(
 
 /// Parse a raw Ethernet frame and return the DNS response ID + rcode,
 /// or None if the frame is not a valid DNS response.
-fn parse_dns_from_frame(frame: &[u8]) -> Option<(u16, u8)> {
+/// Cores one AF_XDP stack may use: those of the NIC's node among `allowed` (which is already
+/// inside the process affinity mask), and, when the mask holds none of them, the mask's own
+/// cores - with `true` to say so. Never a core outside the mask (#27).
+pub(crate) fn xdp_core_pool(
+    allowed: &[usize],
+    nic_node: Option<usize>,
+    node_of: impl Fn(usize) -> Option<usize>,
+) -> (Vec<usize>, bool) {
+    if nic_node.is_none() { return (allowed.to_vec(), false); }
+    let local: Vec<usize> = allowed.iter().copied().filter(|&c| node_of(c) == nic_node).collect();
+    if local.is_empty() { (allowed.to_vec(), !allowed.is_empty()) } else { (local, false) }
+}
+
+#[cfg(test)]
+mod core_pool_tests {
+    use super::xdp_core_pool;
+
+    /// Cores 0-7 on node 0, 8-15 on node 1.
+    fn node_of(cpu: usize) -> Option<usize> { Some(cpu / 8) }
+
+    #[test]
+    fn the_nics_own_node_is_preferred_and_the_mask_is_never_left() {
+        let mask: Vec<usize> = (4..12).collect(); // half of each node
+        assert_eq!(xdp_core_pool(&mask, Some(1), node_of), (vec![8, 9, 10, 11], false));
+        assert_eq!(xdp_core_pool(&mask, Some(0), node_of), (vec![4, 5, 6, 7], false));
+    }
+
+    #[test]
+    fn a_mask_without_a_single_core_of_the_nics_node_says_so_rather_than_leaving_it() {
+        let mask: Vec<usize> = (0..4).collect();
+        assert_eq!(xdp_core_pool(&mask, Some(1), node_of), (vec![0, 1, 2, 3], true));
+        // No NUMA information: every allowed core, and nothing to report.
+        assert_eq!(xdp_core_pool(&mask, None, node_of), (vec![0, 1, 2, 3], false));
+        assert_eq!(xdp_core_pool(&[], Some(1), node_of), (vec![], false));
+    }
+}
+
+fn parse_dns_from_frame(frame: &[u8]) -> Option<(u16, u8, u16, usize)> {
     if frame.len() < ETH_HDR + 2 { return None; }
 
     // Skip a single 802.1Q VLAN tag if present (#188 / dnsmark#7). With
@@ -496,474 +636,9 @@ fn parse_dns_from_frame(frame: &[u8]) -> Option<(u16, u8)> {
     let dns_off = l2 + ip_hdr_len + UDP_HDR;
     if frame.len() < dns_off + 12 { return None; }
 
-    parse_response(&frame[dns_off..]).map(|r| (r.id, r.rcode))
-}
-
-// ── XDP receiver OS thread ─────────────────────────────────────────────────
-
-fn xdp_receiver_thread(
-    sock:            XskSocket,
-    in_flight:       Arc<InFlight>,
-    global_in_flight: Arc<AtomicUsize>,
-    stats:           Arc<StatsCollector>,
-    shutdown:        Arc<AtomicBool>,
-    timeout_dur:     Duration,
-) {
-    let mut last_timeout_check = Instant::now();
-    let mut idle_spins: u32 = 0;
-
-    loop {
-        if shutdown.load(Ordering::Relaxed) { break; }
-
-        // Drain RX ring (busy-poll — no 100 ms poll() that would stall the hot path).
-        let descs = sock.rx.consume_rx();
-
-        if descs.is_empty() {
-            // No RX descriptors: kick the driver to consume the fill ring and
-            // produce RX (required under XDP_USE_NEED_WAKEUP), then back off briefly.
-            if sock.umem.fill.needs_wakeup() {
-                unsafe {
-                    libc::recvfrom(
-                        sock.fd, std::ptr::null_mut(), 0, libc::MSG_DONTWAIT,
-                        std::ptr::null_mut(), std::ptr::null_mut(),
-                    );
-                }
-            }
-            idle_spins += 1;
-            if idle_spins >= 1024 {
-                // Long idle: sleep on poll so we don't burn a core for nothing,
-                // but stay responsive (1 ms) for shutdown + timeout sweeps.
-                let mut pfd = libc::pollfd { fd: sock.fd, events: libc::POLLIN, revents: 0 };
-                unsafe { libc::poll(&mut pfd, 1, 1); }
-                idle_spins = 0;
-            } else {
-                std::hint::spin_loop();
-            }
-            // Timeout sweep while idle.
-            let now = Instant::now();
-            if now.duration_since(last_timeout_check) >= Duration::from_millis(10) {
-                let expired = in_flight.sweep_expired(timeout_dur);
-                if expired > 0 {
-                    for _ in 0..expired {
-                        stats.inc_timeout(); // timeout = loss, not a completion or latency
-                    }
-                    global_in_flight.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| Some(x.saturating_sub(expired))).ok();
-                }
-                last_timeout_check = now;
-            }
-            continue;
-        }
-        idle_spins = 0;
-
-        {
-            let mut completed = 0usize;
-
-            {
-                let mut recycle: Vec<u64> = Vec::with_capacity(descs.len());
-
-                for desc in &descs {
-                    let frame = unsafe { sock.umem.frame(desc.addr, desc.len as usize) };
-                    if let Some((id, rcode)) = parse_dns_from_frame(frame) {
-                        if let Some(rtt_us) = in_flight.take(id) {
-                            stats.record_response(rcode, rtt_us);
-                            completed += 1;
-                        }
-                    }
-                    recycle.push(desc.addr);
-                }
-
-                // Return frames to fill ring for re-use.
-                sock.umem.fill.enqueue_batch(&recycle);
-            }
-
-            if completed > 0 {
-                global_in_flight.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-                    Some(x.saturating_sub(completed))
-                }).ok();
-            }
-        }
-
-        // Completion ring is drained by XDP TX sender threads.
-
-        // Expire timed-out queries every 10 ms.
-        let now = Instant::now();
-        if now.duration_since(last_timeout_check) >= Duration::from_millis(10) {
-            let expired = in_flight.sweep_expired(timeout_dur);
-            if expired > 0 {
-                for _ in 0..expired { stats.inc_timeout(); }
-                global_in_flight.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-                    Some(x.saturating_sub(expired))
-                }).ok();
-            }
-            last_timeout_check = now;
-        }
-    }
-}
-
-// ── XDP sender OS thread ───────────────────────────────────────────────────
-//
-// Identical to udp.rs sender_thread except:
-//   - Uses a SHARED in_flight map and GLOBAL DNS ID counter (AtomicU16).
-//   - Does not start a receiver — the shared XDP receiver handles all responses.
-
-#[allow(clippy::too_many_arguments)]
-fn xdp_sender_thread(
-    fd:               i32,
-    in_flight:        Arc<InFlight>,
-    global_in_flight: Arc<AtomicUsize>,
-    global_id:        Arc<AtomicU16>,
-    query_source:     Arc<dyn QuerySource>,
-    stats:            Arc<StatsCollector>,
-    shutdown:         Arc<AtomicBool>,
-    qps_per_worker:   Arc<AtomicU64>,
-    verbose:          bool,
-    max_outstanding:  usize,
-) {
-    let mut next_send  = Instant::now();
-    let mut last_qps:   u64 = 0;
-    let mut send_interval = Duration::ZERO;
-
-    loop {
-        if shutdown.load(Ordering::Relaxed) { break; }
-
-        let qps = qps_per_worker.load(Ordering::Relaxed);
-
-        if qps > 0 {
-            if qps != last_qps {
-                send_interval = Duration::from_secs_f64(1.0 / qps as f64);
-                next_send = Instant::now();
-                last_qps = qps;
-            }
-
-            if max_outstanding > 0
-                && global_in_flight.load(Ordering::Relaxed) >= max_outstanding
-            {
-                next_send = Instant::now() + send_interval;
-                continue;
-            }
-
-            let now = Instant::now();
-            if now < next_send {
-                std::thread::sleep(next_send - now);
-                if shutdown.load(Ordering::Relaxed) { break; }
-            }
-            next_send += send_interval;
-            if next_send < Instant::now() { next_send = Instant::now(); }
-
-            let id = global_id.fetch_add(1, Ordering::Relaxed);
-            let entry = query_source.next();
-            let qbytes = build_query(id, &entry.name, entry.qtype);
-            let ret = unsafe {
-                libc::send(fd, qbytes.as_ptr() as *const libc::c_void, qbytes.len(), 0)
-            };
-            if ret >= 0 {
-                in_flight.insert(id);
-                global_in_flight.fetch_add(1, Ordering::Relaxed);
-                stats.inc_sent();
-                if verbose {
-                    tracing::debug!(id, name = %entry.name, "XDP sent query");
-                }
-            } else {
-                tracing::debug!("XDP UDP send error: {}", std::io::Error::last_os_error());
-                stats.inc_error();
-            }
-        } else {
-            // Unlimited mode: burst-send up to headroom in global cap.
-            let headroom = if max_outstanding > 0 {
-                let cur = global_in_flight.load(Ordering::Relaxed);
-                if cur >= max_outstanding {
-                    std::thread::yield_now();
-                    last_qps = 0;
-                    continue;
-                }
-                (max_outstanding - cur).min(64)
-            } else {
-                64
-            };
-
-            let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(headroom);
-            let mut ids:  Vec<u16>     = Vec::with_capacity(headroom);
-            for _ in 0..headroom {
-                let id = global_id.fetch_add(1, Ordering::Relaxed);
-                let entry = query_source.next();
-                bufs.push(build_query(id, &entry.name, entry.qtype));
-                ids.push(id);
-            }
-
-            let mut iovecs: Vec<libc::iovec> = bufs.iter()
-                .map(|b| libc::iovec { iov_base: b.as_ptr() as *mut _, iov_len: b.len() })
-                .collect();
-            let mut msgs: Vec<libc::mmsghdr> = iovecs.iter_mut()
-                .map(|iov| {
-                    let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
-                    m.msg_hdr.msg_iov = iov as *mut _;
-                    m.msg_hdr.msg_iovlen = 1;
-                    m
-                })
-                .collect();
-
-            let sent = unsafe {
-                libc::sendmmsg(
-                    fd, msgs.as_mut_ptr(), msgs.len() as libc::c_uint,
-                    libc::MSG_DONTWAIT as _,
-                )
-            };
-            let sent = if sent < 0 { 0usize } else { sent as usize };
-
-            if sent > 0 {
-                for &id in ids.iter().take(sent) {
-                    in_flight.insert(id);
-                }
-                global_in_flight.fetch_add(sent, Ordering::Relaxed);
-                stats.inc_sent_n(sent);
-            }
-
-            last_qps = 0;
-        }
-    }
-}
-
-// ── XDP TX sender ─────────────────────────────────────────────────────────
-
-/// Write one DNS query as a complete Ethernet frame to the XDP TX ring.
-/// Returns false if the TX pool is empty (caller should yield and retry).
-fn xdp_tx_one(state: &XdpTxState, dns: &[u8]) -> bool {
-    let frame_addr = match state.pool.lock().pop() {
-        Some(a) => a,
-        None    => return false,
-    };
-
-    let frame_len = unsafe {
-        let buf = std::slice::from_raw_parts_mut(
-            state.area.add(frame_addr as usize),
-            FRAME_SIZE as usize,
-        );
-        state.hdr.write_frame(buf, dns)
-    };
-
-    let desc = XdpDesc { addr: frame_addr, len: frame_len as u32, options: 0 };
-    let (enqueued, kick) = {
-        let tx = state.tx.lock();
-        let n = tx.produce_tx(&[desc]);
-        (n, tx.needs_wakeup())
-    };
-    if enqueued == 0 {
-        state.pool.lock().push(frame_addr);
-        return false;
-    }
-    if kick {
-        unsafe {
-            libc::sendto(
-                state.fd,
-                std::ptr::null(),
-                0,
-                libc::MSG_DONTWAIT,
-                &state.sa as *const SockaddrXdp as *const libc::sockaddr,
-                std::mem::size_of::<SockaddrXdp>() as libc::socklen_t,
-            );
-        }
-    }
-    true
-}
-
-/// Zero-alloc batched TX (the line-rate hot path). Pops up to `count` frames from
-/// the per-queue pool, writes each DNS query DIRECTLY into its UMEM frame via the
-/// wire pool (one SIMD copy, no intermediate Vec, no double copy), stamps the
-/// Eth/IP/UDP header, submits ALL descriptors in one produce_tx and kicks once.
-/// `descs`, `out_ids`, `addrs` are caller-owned reused scratch (no per-batch alloc).
-/// Generates ids from the worker's disjoint range. Returns the count placed on the ring.
-#[allow(clippy::too_many_arguments)]
-fn xdp_tx_batch_inline(
-    state:     &XdpTxState,
-    wire_pool: &WireQueryPool,
-    id_base:   u16,
-    id_span:   usize,
-    id_ctr:    &mut usize,
-    tmpl_idx:  &mut usize,
-    count:     usize,
-    descs:     &mut Vec<XdpDesc>,
-    out_ids:   &mut Vec<u16>,
-    addrs:     &mut Vec<u64>,
-) -> usize {
-    descs.clear();
-    out_ids.clear();
-    addrs.clear();
-    {
-        let mut pool = state.pool.lock();
-        let take = count.min(pool.len());
-        for _ in 0..take {
-            if let Some(a) = pool.pop() { addrs.push(a); }
-        }
-    }
-    if addrs.is_empty() { return 0; }
-
-    for &addr in addrs.iter() {
-        let id = id_base.wrapping_add((*id_ctr % id_span) as u16); *id_ctr += 1;
-        // SAFETY: addr is a valid frame offset popped from this queue's own pool;
-        //         the UMEM region [addr, addr+FRAME_SIZE) is mapped and owned solely
-        //         by this worker until it is recycled via the completion ring.
-        let buf = unsafe {
-            std::slice::from_raw_parts_mut(state.area.add(addr as usize), FRAME_SIZE as usize)
-        };
-        // Wire pool writes the DNS query straight into the frame payload region
-        // (after the 42- or 46-byte Eth(+VLAN)/IP/UDP header) — no scratch, no realloc.
-        let dns_len = wire_pool.write_with_index(*tmpl_idx, id, &mut buf[state.hdr.outer()..]);
-        *tmpl_idx += 1;
-        let total = state.hdr.write_header(buf, dns_len);
-        descs.push(XdpDesc { addr, len: total as u32, options: 0 });
-        out_ids.push(id);
-    }
-
-    let enqueued = {
-        let tx = state.tx.lock();
-        tx.produce_tx(descs)
-    };
-    if enqueued < addrs.len() {
-        let mut pool = state.pool.lock();
-        for &a in &addrs[enqueued..] { pool.push(a); }
-    }
-    // ALWAYS kick on a TX-only flood. NEED_WAKEUP can report "no wakeup needed"
-    // while no NAPI is running (there is no RX traffic to trigger the softirq on a
-    // pure generator), so frames would sit unsent in the TX ring → throughput
-    // plateaus and turns noisy. An unconditional sendto kick guarantees the driver
-    // services the queue every batch.
-    if enqueued > 0 {
-        unsafe {
-            libc::sendto(
-                state.fd, std::ptr::null(), 0, libc::MSG_DONTWAIT,
-                &state.sa as *const SockaddrXdp as *const libc::sockaddr,
-                std::mem::size_of::<SockaddrXdp>() as libc::socklen_t,
-            );
-        }
-    }
-    enqueued
-}
-
-#[allow(clippy::too_many_arguments)]
-fn xdp_tx_sender_thread(
-    state:            Arc<XdpTxState>,
-    in_flight:        Arc<InFlight>,
-    global_in_flight: Arc<AtomicUsize>,
-    wire_pool:        Arc<WireQueryPool>,
-    worker_id:        usize,
-    num_workers:      usize,
-    stats:            Arc<StatsCollector>,
-    shutdown:         Arc<AtomicBool>,
-    qps_per_worker:   Arc<AtomicU64>,
-    verbose:          bool,
-    max_outstanding:  usize,
-) {
-    // Per-worker disjoint DNS-id range: no shared global_id atomic, and disjoint
-    // slots in the lock-free in_flight table → zero cross-core contention.
-    let nw      = num_workers.max(1);
-    let id_span = (65536usize / nw).max(1);
-    let id_base = ((worker_id % nw) * id_span) as u16;
-    let mut id_ctr: usize = 0;
-    let mut tmpl_idx: usize = worker_id;        // private template cursor (no shared atomic)
-    let mut single_buf = vec![0u8; MAX_QUERY];
-    // Reused per-worker scratch for the batched TX path — zero allocation in the hot
-    // loop. The old per-packet `vec![0u8; MAX_QUERY]` hammered the global allocator
-    // across cores and flat-lined throughput at ~700k regardless of core count.
-    let mut descs_scratch: Vec<XdpDesc> = Vec::with_capacity(TX_BATCH);
-    let mut ids_scratch:   Vec<u16>     = Vec::with_capacity(TX_BATCH);
-    let mut addrs_scratch: Vec<u64>     = Vec::with_capacity(TX_BATCH);
-
-    // Sharded counters: accumulate locally, flush to the shared atomics only every
-    // FLUSH_N sends. A per-batch fetch_add on stats.sent / global_in_flight bounces
-    // ONE cache line across every core (cross-CCX on the Threadripper) → that is the
-    // anti-scaling (500k/worker @ c=2 collapsing to 81k/worker @ c=8). Flushing rarely
-    // keeps the hot path per-core, zero shared per-packet state (the Runbound model).
-    const FLUSH_N: usize = 1024;
-    let mut local_sent: usize = 0;
-
-    let mut next_send    = Instant::now();
-    let mut last_qps: u64 = 0;
-    let mut send_interval = Duration::ZERO;
-
-    loop {
-        if shutdown.load(Ordering::Relaxed) { break; }
-
-        // Recycle completed TX frames back to pool
-        {
-            let done = state.comp.lock().dequeue_all();
-            if !done.is_empty() { state.pool.lock().extend_from_slice(&done); }
-        }
-
-        let qps = qps_per_worker.load(Ordering::Relaxed);
-
-        if qps > 0 {
-            if qps != last_qps {
-                send_interval = Duration::from_secs_f64(1.0 / qps as f64);
-                next_send = Instant::now();
-                last_qps = qps;
-            }
-            if max_outstanding > 0
-                && global_in_flight.load(Ordering::Relaxed) >= max_outstanding
-            {
-                next_send = Instant::now() + send_interval;
-                continue;
-            }
-            let now = Instant::now();
-            if now < next_send {
-                std::thread::sleep(next_send - now);
-                if shutdown.load(Ordering::Relaxed) { break; }
-            }
-            next_send += send_interval;
-            if next_send < Instant::now() { next_send = Instant::now(); }
-
-            let id  = id_base.wrapping_add((id_ctr % id_span) as u16); id_ctr += 1;
-            let len = wire_pool.write_with_index(tmpl_idx, id, &mut single_buf); tmpl_idx += 1;
-            if xdp_tx_one(&state, &single_buf[..len]) {
-                in_flight.insert(id);
-                local_sent += 1;
-                if local_sent >= FLUSH_N {
-                    stats.inc_sent_n(local_sent);
-                    if max_outstanding > 0 { global_in_flight.fetch_add(local_sent, Ordering::Relaxed); }
-                    local_sent = 0;
-                }
-                if verbose { tracing::debug!(id, "XDP TX sent query"); }
-            }
-        } else {
-            // Unlimited: burst up to headroom
-            let headroom = if max_outstanding > 0 {
-                let cur = global_in_flight.load(Ordering::Relaxed);
-                if cur >= max_outstanding {
-                    std::thread::yield_now();
-                    last_qps = 0;
-                    continue;
-                }
-                (max_outstanding - cur).min(TX_BATCH)
-            } else {
-                TX_BATCH
-            };
-
-            // Zero-alloc batched TX: DNS written straight into the UMEM frames via
-            // the wire pool, reused scratch, one produce_tx + one kick. No per-packet
-            // allocation (the allocator contention that flat-lined the per-core scaling).
-            let sent = xdp_tx_batch_inline(
-                &state, &wire_pool, id_base, id_span, &mut id_ctr, &mut tmpl_idx,
-                headroom, &mut descs_scratch, &mut ids_scratch, &mut addrs_scratch,
-            );
-            if sent > 0 {
-                for &id in ids_scratch.iter().take(sent) { in_flight.insert(id); }
-                local_sent += sent;
-                if local_sent >= FLUSH_N {
-                    stats.inc_sent_n(local_sent);
-                    if max_outstanding > 0 { global_in_flight.fetch_add(local_sent, Ordering::Relaxed); }
-                    local_sent = 0;
-                }
-            } else {
-                std::thread::yield_now();
-            }
-            last_qps = 0;
-        }
-    }
-
-    // Flush any remaining locally-counted sends so the final stats are exact.
-    if local_sent > 0 {
-        stats.inc_sent_n(local_sent);
-        if max_outstanding > 0 { global_in_flight.fetch_add(local_sent, Ordering::Relaxed); }
-    }
+    // UDP destination port: the source port the query left with.
+    let dport = u16::from_be_bytes([frame[l2 + ip_hdr_len + 2], frame[l2 + ip_hdr_len + 3]]);
+    parse_response(&frame[dns_off..]).map(|r| (r.id, r.rcode, dport, dns_off))
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────
@@ -1005,7 +680,7 @@ pub fn start_xdp_receive_path(
             None => {
                 let msg = format!(
                     "XDP: '{}' is a virtual interface (Proxmox bridge / vmbr / veth) \
-                     — XDP disabled, falling back to UDP receive. \
+                     — AF_XDP cannot bind it. \
                      For native XDP use the physical NIC directly.",
                     iface
                 );
@@ -1015,24 +690,6 @@ pub fn start_xdp_receive_path(
         }
     }
     do_start_xdp_receive_path(iface, server, server_port, in_flight, global_in_flight, stats, shutdown, timeout_dur)
-}
-
-/// Parse the NIC's NUMA-local logical CPUs from /sys (e.g. "32-39,96-103").
-/// Lower half = physical cores, upper half = their HT siblings (same node).
-fn nic_local_logical_cpus(iface: &str) -> Vec<usize> {
-    let s = std::fs::read_to_string(format!("/sys/class/net/{iface}/device/local_cpulist"))
-        .unwrap_or_default();
-    let mut v = Vec::new();
-    for part in s.trim().split(',') {
-        if let Some((a, b)) = part.split_once('-') {
-            if let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
-                v.extend(a..=b);
-            }
-        } else if let Ok(a) = part.trim().parse::<usize>() {
-            v.push(a);
-        }
-    }
-    v
 }
 
 /// Pin the calling thread to a specific logical CPU id.
@@ -1056,24 +713,37 @@ fn do_start_xdp_receive_path(
     shutdown:         Arc<AtomicBool>,
     timeout_dur:      Duration,
 ) -> Result<XdpHandle, String> {
-    // #188 / dnsmark#7: AF_XDP zero-copy is unsupported on a VLAN sub-interface
-    // (bind → errno 95). When a manual 802.1Q tag is injected (env `DNSMARK_VLAN`),
-    // bind the XDP datapath (prog load, XSK, NIC queues, NUMA) to the PHYSICAL
-    // parent; keep `addr_iface` (the routed sub-interface) for the source IP/MAC.
+    // #188 / dnsmark#7: AF_XDP zero-copy is unsupported on a VLAN sub-interface (bind fails
+    // with errno 95). When the target is reached through one, bind the datapath (program,
+    // sockets, queues, NUMA) to the PHYSICAL parent and put the 802.1Q tag on the frames
+    // ourselves; `addr_iface` (the routed sub-interface) still gives the source IP and MAC.
     let addr_iface: &str = iface;
+    let vlan = frame::vlan_for(addr_iface);
     let phys_owned;
-    let iface: &str = if std::env::var("DNSMARK_VLAN")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&v| v != 0)
-        .is_some()
-    {
-        match super::socket::parent_interface(iface) {
-            Some(p) => { phys_owned = p; tracing::info!("[XDP] VLAN tag injection: binding physical parent '{}' (addr iface '{}')", phys_owned, addr_iface); &phys_owned }
-            None => iface,
+    let iface: &str = match (vlan, super::socket::parent_interface(iface)) {
+        (Some(vid), Some(p)) => {
+            phys_owned = p;
+            tracing::info!("[XDP] VLAN {}: binding physical parent '{}' (addr iface '{}')", vid, phys_owned, addr_iface);
+            &phys_owned
         }
-    } else {
-        iface
+        // Without BOTH the VID and the physical parent the datapath stays on the
+        // sub-interface, and that is the 1.46 M q/s of #29: one rx queue in sysfs, so one
+        // worker, zero-copy refused, generic XDP. It used to happen in silence.
+        _ => {
+            if frame::looks_like_vlan(addr_iface) {
+                tracing::warn!(
+                    "[XDP] {} looks like a VLAN sub-interface but {} - the datapath stays on \
+                     it: expect one queue, one worker, and a copy-mode bind (see #29). Set \
+                     DNSMARK_VLAN=<vid> if /proc/net/vlan is not readable here.",
+                    addr_iface,
+                    match (frame::vlan_for(addr_iface), super::socket::parent_interface(addr_iface)) {
+                        (None, _) => "its VLAN id could not be read",
+                        (_, None) => "its physical parent could not be resolved",
+                        _ => "the parent switch did not happen",
+                    });
+            }
+            iface
+        }
     };
 
     let ifidx = iface_index(iface)
@@ -1081,98 +751,106 @@ fn do_start_xdp_receive_path(
 
     let mut handle = XdpHandle::load(iface)?;
 
-    // Build Ethernet frame header for XDP TX (IPv4 only; IPv6 falls back to sendmmsg).
-    let frame_hdr_opt: Option<FrameHeader> = (|| {
-        let IpAddr::V4(dst_ip) = server else {
-            tracing::warn!("[XDP TX] server is IPv6 — AF_XDP TX unavailable, using sendmmsg");
-            return None;
-        };
-        let src_ip = match frame::local_ipv4(addr_iface) {
-            Some(v) => v,
-            None => { tracing::warn!("[XDP TX] no IPv4 on {} — using sendmmsg", iface); return None; }
-        };
-        let src_mac = match frame::local_mac(addr_iface) {
-            Some(v) => v,
-            None => { tracing::warn!("[XDP TX] no MAC on {} — using sendmmsg", iface); return None; }
-        };
-        let dst_mac = match frame::resolve_server_mac(dst_ip) {
-            Some(v) => v,
-            None => {
-                tracing::warn!(
-                    "[XDP TX] could not resolve MAC of {} (ARP) — FALLING BACK TO sendmmsg \
-                     (NOT zero-copy XDP TX!). Populate ARP: `ip neigh replace {} lladdr <mac> dev {} nud permanent`",
-                    dst_ip, dst_ip, iface
-                );
-                return None;
-            }
-        };
-        tracing::info!(
-            "[XDP TX] frame header: src={} dst={} sport=12345 dport={}",
-            src_ip, dst_ip, server_port
-        );
-        Some(FrameHeader::new(src_mac, dst_mac, src_ip, dst_ip, 12345, server_port))
-    })();
+    // Ethernet + IPv4 + UDP header of every query frame. Without it nothing can be sent through
+    // AF_XDP: that is an error, not a reason to send through the kernel behind `--xdp`.
+    let src_mac = frame::local_mac(addr_iface)
+        .ok_or_else(|| format!("no MAC address on {addr_iface}"))?;
+    // The source address comes from the routed interface, of the target's own family and, in
+    // IPv6, of its scope: a link-local target answered from a global address goes nowhere.
+    let (src_ip, dst_mac): (IpAddr, [u8; 6]) = match server {
+        IpAddr::V4(dst) => (
+            IpAddr::V4(frame::local_ipv4(addr_iface)
+                .ok_or_else(|| format!("no IPv4 address on {addr_iface}"))?),
+            frame::resolve_server_mac(dst).ok_or_else(|| format!(
+                "could not resolve the MAC address of {dst} (no ARP reply). Check the link, \
+                 or set it: ip neigh replace {dst} lladdr <mac> dev {addr_iface} nud \
+                 permanent"))?,
+        ),
+        IpAddr::V6(dst) => (
+            IpAddr::V6(frame::local_ipv6(addr_iface, dst).ok_or_else(|| format!(
+                "no IPv6 address of {dst}'s scope on {addr_iface} (a link-local target needs \
+                 a link-local source)"))?),
+            frame::resolve_server_mac_v6(dst, addr_iface).ok_or_else(|| format!(
+                "could not resolve the MAC address of {dst} (no neighbour entry). Check the \
+                 link, or set it: ip -6 neigh replace {dst} lladdr <mac> dev {addr_iface} \
+                 nud permanent"))?,
+        ),
+    };
+    tracing::info!(
+        "[XDP TX] frame header: src={} dst={} dport={} ({}; source port rewritten per frame)",
+        src_ip, server, server_port,
+        if server.is_ipv6() { "IPv6, UDP checksum computed per frame" } else { "IPv4" });
+    let frame_hdr =
+        FrameHeader::for_target(src_mac, dst_mac, src_ip, server, 12345, server_port, vlan)?;
+    // Registered by the engine under the routed interface (the VLAN sub-interface, if any).
+    let unified_cfg = unified_cfg_for(addr_iface).or_else(|| unified_cfg_for(iface))
+        .ok_or_else(|| format!("no AF_XDP run configuration for {iface}"))?;
+
+    // If set-up fails half-way, the workers already spawned are waiting for `go`: release them
+    // through the shutdown flag instead of leaving them parked for the life of the process.
+    struct AbortUnlessStarted<'a>(bool, &'a AtomicBool);
+    impl Drop for AbortUnlessStarted<'_> {
+        fn drop(&mut self) {
+            if !self.0 { self.1.store(true, Ordering::Relaxed); }
+        }
+    }
+    let mut started = AbortUnlessStarted(false, &shutdown);
 
     let hw_queue_count = get_rx_queue_count(iface);
-    let mut tx_states: Vec<Arc<XdpTxState>> = Vec::new();
     let mut n_unified: usize = 0;
 
-    // NIC-local NUMA node + logical CPUs. The UMEM is bound here and the receiver
-    // threads are pinned to local HT siblings so neither the DMA nor the response
-    // parsing ever crosses to a remote node (measured: NIC on node 4, receivers
-    // floating onto remote cpus 18/31/83/95 → cross-NUMA, per-core throughput cap).
+    // One busy-poll RX+TX worker per NIC queue, each pinned to its own PHYSICAL core of the
+    // NIC's NUMA node (never an SMT sibling: a worker saturates its core, a sibling worker
+    // takes throughput away instead of adding it; never a remote node: every DMA and every
+    // frame access would cross the interconnect). The number of workers is the number of
+    // such cores, not the number of hardware queues: one XSK per queue on a card with more
+    // queues than local cores put several workers on each core (measured: 40 workers on 10
+    // cores, 265 k q/s against 1.3 M with 10). On a single-node host every core is local.
+    // Inside the affinity mask dnsmark was started with: `taskset -c 48-63 dnsmark --xdp`
+    // used to pin its workers to the NIC's node whatever the mask said (#27).
     let nic_node = crate::autodetect::numa_node_for_iface(iface);
-    let local_cpus = nic_local_logical_cpus(iface);
-    if let Some(node) = nic_node {
-        tracing::info!("[XDP] NIC node {}, local cpus {:?}", node, local_cpus);
+    let allowed = crate::transport::allowed_cores_for_node(nic_node);
+    let (mut core_pool, off_node) = xdp_core_pool(&allowed, nic_node, crate::autodetect::numa_node_for_cpu);
+    if core_pool.is_empty() {
+        // Nothing to pin to: an unreadable /sys topology, or a mask that holds no core this
+        // code recognises. Run unpinned on every CPU rather than spawn no worker at all,
+        // which ended the run with zero queries and not one message.
+        if !unified_cfg.quiet {
+            eprintln!(
+                "[dnsmark] note: no usable core found for {iface} (affinity mask or /sys \
+                 topology): the AF_XDP worker(s) run unpinned.");
+        }
+        let n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
+        core_pool = (0..n).collect();
     }
-
-    // One busy-poll RX+TX worker per NIC-local PHYSICAL core. Binding one XSK
-    // per HW queue (often = num CPUs, e.g. 40) oversubscribes the few NIC-local
-    // cores the workers are pinned to (measured: 40 workers on 10 cores = 265k
-    // qps vs 1.3M with 10). Cap to the local physical-core count; this needs no
-    // `ethtool -L` (reconfiguring channels around an active ZC bind wedges the
-    // ixgbe queue state until a module reload).
-    // Spread workers across ALL physical cores, NUMA-local node first (the X520
-    // can fan RSS to many queues, but one busy-poll worker per PHYSICAL core is
-    // the stable point; >1 worker/core overdrives the ixgbe ZC datapath and
-    // collapses throughput). Cross-NUMA cores are used only after local ones.
-    // Worker core pool = NIC-LOCAL logical CPUs (physical cores first, then their
-    // HT siblings — see nic_local_logical_cpus ordering). Cap per NIC to the
-    // physical-core count: a single X520 port is link-bound at ~that many busy
-    // workers. For dual fibre the global cursor gives NIC1 the physical cores and
-    // NIC2 their HT siblings — both stay on the NIC-local NUMA node (cross-NUMA
-    // node1 placement is QPI-bound and ~30% slower).
-    // PHYSICAL cores only — NEVER HyperThread siblings: the ASM/SIMD wire path
-    // saturates a physical core's execution units, so an HT-sibling worker steals
-    // throughput instead of adding it. NIC-local NUMA node first, then at most
-    // REMOTE_CORE_CAP cross-NUMA cores: the inter-socket QPI saturates beyond ~6
-    // remote workers feeding a node-0 NIC, and past that the ixgbe ZC datapath
-    // collapses (the dual-Xeon-v2 "16 = 10+6" limit, empirically verified).
-    let phys_sorted = crate::autodetect::physical_cores_numa_sorted(nic_node);
-    let n_local = phys_sorted.iter()
-        .filter(|&&c| crate::autodetect::numa_node_for_cpu(c) == nic_node)
-        .count().max(1);
-    // Worker budget. A single X520 port is link-bound at ~10-12 busy workers;
-    // extra cores only serve the SECOND port of a dual-fibre setup. Two regimes:
-    //  - 2-socket Intel (Xeon-v2 + X520): inter-socket QPI collapses the ixgbe ZC
-    //    datapath beyond ~6 cross-NUMA workers => 10 local + 6 remote = 16 total.
-    //  - many-node AMD (Infinity Fabric, cheap cross-CCX) => 12 per port, 24 total.
-    // #15-P2: pin STRICTLY to this NIC's NUMA-local physical cores. The old remote
-    // "spill" (10+6) shared cores across NICs via a global cursor and collided in
-    // multi-NIC; with one busy-poll worker per NIC-local physical core each fibre runs
-    // on its own node and two 10G links scale independently (clean 10+10). On a
-    // single-NUMA host nic_node is None → all physical cores are "local".
-    let core_pool: Vec<usize> = if nic_node.is_some() {
-        phys_sorted.into_iter()
-            .filter(|&c| crate::autodetect::numa_node_for_cpu(c) == nic_node)
-            .collect()
-    } else {
-        phys_sorted
+    if off_node && !unified_cfg.quiet {
+        eprintln!(
+            "[dnsmark] note: no core of {iface}'s NUMA node ({}) is inside the affinity mask this \
+             run was started with: the {} core(s) left for its AF_XDP workers are on another \
+             node, so every frame crosses the interconnect. Widen the mask, or pin to the \
+             NIC's node.",
+            nic_node.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into()), core_pool.len());
+    }
+    // The stacks of one run whose NICs sit on this node share its cores: without the split the
+    // first stack took them all and the others got no worker at all - a second target that
+    // completed nothing (`--compare --xdp`, or two ports of one card in multi-NIC).
+    let stacks_here = {
+        let mut seen: Vec<&str> = Vec::new();
+        for i in unified_cfg.run_ifaces.iter().map(|s| s.as_str()).chain(std::iter::once(iface)) {
+            if !seen.contains(&i) && crate::autodetect::numa_node_for_iface(i) == nic_node { seen.push(i); }
+        }
+        seen.len().max(1)
     };
-    let queue_count = (hw_queue_count as usize).min(core_pool.len()).max(1) as u32;
-    let _ = n_local;
+    let core_share = (core_pool.len() / stacks_here).max(1);
+    let queue_count = (hw_queue_count as usize).min(core_share).max(1) as u32;
     tracing::info!("[XDP] {} HW queues, spawning {} worker(s) (NIC-local physical cores)", hw_queue_count, queue_count);
+    // Each worker owns 65536 / workers DNS ids and the window is shared between the workers:
+    // above that share, a worker that happens to hold most of the window reuses ids that are
+    // still pending (each such reuse is detected and counted as a timeout).
+    if unified_cfg.max_outstanding > 65_536 / queue_count as usize {
+        eprintln!("[dnsmark] note: --max-outstanding {} with {queue_count} AF_XDP workers: each worker has {} DNS ids; a worker holding more than that in flight reuses pending ids, counted as timeouts.",
+            unified_cfg.max_outstanding, 65_536 / queue_count as usize);
+    }
 
     // RSS RX-steering — mode-dependent, this is the #15-P1 fix.
     //
@@ -1192,27 +870,22 @@ fn do_start_xdp_receive_path(
     //
     // TX always spreads across all bound queues regardless. `ethtool -X` rewrites the
     // RETA only (safe around a live zero-copy bind).
-    let unified_cfg = unified_cfg_for(iface);
-    let firehose = matches!(unified_cfg, Some(ref cfg) if cfg.max_outstanding == 0);
-    let rss_queues = if firehose { queue_count.max(1) } else { 1 };
-    match std::process::Command::new("ethtool")
-        .args(["-X", iface, "equal", &rss_queues.to_string()])
-        .output()
-    {
-        Ok(o) if o.status.success() => tracing::info!(
-            iface = %iface, rss_queues,
-            "[XDP] RSS RX steered across {} queue(s) ({} mode) for parallel draining",
-            rss_queues, if firehose { "firehose/throughput" } else { "closed-loop/latency" }
-        ),
-        Ok(o) => tracing::warn!(
-            iface = %iface,
-            "[XDP] ethtool -X equal {} failed: {} - XDP RX may miss RSS-spread responses",
-            rss_queues, String::from_utf8_lossy(&o.stderr).trim()
-        ),
-        Err(e) => tracing::warn!(iface = %iface, "[XDP] ethtool -X spawn failed: {e}"),
-    }
+    let firehose = unified_cfg.max_outstanding == 0;
 
+    // Workers transmit only once every queue of this NIC is bound. Binding an XSK restarts the
+    // NIC's rings, so a worker that started as soon as its own queue was up had its first
+    // queries (and their replies) dropped while the remaining queues were being bound.
+    let go = Arc::new(AtomicBool::new(false));
+    // How many workers were actually started: they share the requested rate between them.
+    let n_live = Arc::new(AtomicUsize::new(0));
     let node_idx = nic_node.unwrap_or(0).min(MAX_NUMA_NODES - 1);
+    if nic_node.is_some_and(|n| n >= MAX_NUMA_NODES) && !unified_cfg.quiet {
+        eprintln!(
+            "[dnsmark] note: {iface} is on NUMA node {} and this build tracks {} nodes, so it \
+             shares node {}'s core cursor: two NICs that far apart can be given the same \
+             cores.",
+            nic_node.unwrap_or(0), MAX_NUMA_NODES, MAX_NUMA_NODES - 1);
+    }
     for q in 0..queue_count {
         // Per-node cursor: this NIC consumes its OWN node's local cores from 0. Two NICs
         // on different nodes never collide (disjoint core pools); two on the same node
@@ -1220,7 +893,7 @@ fn do_start_xdp_receive_path(
         let gi = NODE_CORE_IDX[node_idx].fetch_add(1, Ordering::Relaxed);
         if gi >= core_pool.len() { break; }
         let assigned_core = core_pool[gi];
-        let mut sock = match unsafe { create_xsk_socket(ifidx, q, true) } {
+        let sock = match unsafe { create_xsk_socket(ifidx, q, true) } {
             Ok(s) => { tracing::info!(queue = q, "AF_XDP bound ZERO-COPY"); s }
             Err(zc_err) => match unsafe { create_xsk_socket(ifidx, q, false) } {
                 Ok(s) => { tracing::warn!(queue = q, %zc_err, "AF_XDP zero-copy FAILED — fell back to COPY mode (slow)"); s }
@@ -1241,11 +914,12 @@ fn do_start_xdp_receive_path(
         let st  = stats.clone();
         let sd  = shutdown.clone();
 
-        // ── Unified path (default when the engine set the config + IPv4 frame hdr) ──
         // One thread per queue owns the WHOLE socket and does RX+TX in one loop,
-        // pinned to one NIC-local PHYSICAL core (lower half of local_cpus, 32-39).
+        // pinned to one NIC-local PHYSICAL core.
         // No thread split, no Mutex, no HT sibling stealing the core.
-        if let (Some(cfg), Some(hdr)) = (unified_cfg.clone(), frame_hdr_opt.clone()) {
+        {
+            let cfg = unified_cfg.clone();
+            let hdr = frame_hdr.clone();
             let sa = SockaddrXdp {
                 sxdp_family:         AF_XDP as u16,
                 sxdp_flags:          0,
@@ -1258,83 +932,64 @@ fn do_start_xdp_receive_path(
             let qps = cfg.qps_per_worker.clone();
             let mo  = cfg.max_outstanding;
             let qc  = queue_count as usize;
-            XDP_UNIFIED.store(true, Ordering::Relaxed);
             n_unified += 1;
+            let nl = Arc::clone(&n_live);
+            let go = Arc::clone(&go);
             std::thread::Builder::new()
                 .name(format!("xdp-worker-q{q}"))
                 .spawn(move || {
+                    let _live = LiveThread::enter();
+                    while !go.load(Ordering::Acquire) && !sd.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     if let Some(c) = core { pin_thread_to(c); }
                     let firehose = mo == 0;
                     let track_latency = cfg.ramp;
-                    xdp_unified_worker(sock, hdr, sa, wp, st, sd, qps, q as usize, qc, mo, timeout_dur, ifl, gif, firehose, track_latency);
+                    xdp_unified_worker(sock, hdr, sa, wp, st, sd, qps, nl.load(Ordering::Acquire).max(1), q as usize, qc, mo, timeout_dur, ifl, gif, firehose, track_latency, cfg.verifier.clone());
                 })
                 .map_err(|e| format!("thread spawn: {e}"))?;
-            continue;
         }
 
-        // ── Legacy split path (no unified cfg, or IPv6): extract TX, RX-only recv ──
-        if let Some(ref hdr) = frame_hdr_opt {
-            let area = sock.umem.ptr_at(0);
-            let fd   = sock.fd;
-            let sa   = SockaddrXdp {
-                sxdp_family:         AF_XDP as u16,
-                sxdp_flags:          0,
-                sxdp_ifindex:        ifidx,
-                sxdp_queue_id:       q,
-                sxdp_shared_umem_fd: 0,
-            };
-            let (tx_ring, comp_ring, tx_pool) = sock.extract_tx();
-            tx_states.push(Arc::new(XdpTxState {
-                fd,
-                tx:   Mutex::new(tx_ring),
-                comp: Mutex::new(comp_ring),
-                pool: Mutex::new(tx_pool),
-                hdr:  hdr.clone(),
-                sa,
-                area,
-            }));
-        }
-
-        // Pin the receiver to a NIC-local HT sibling (upper half of local_cpus).
-        let recv_cpu = if local_cpus.len() >= 2 {
-            let half = local_cpus.len() / 2;
-            Some(local_cpus[half + (q as usize % half)])
-        } else {
-            None
-        };
-
-        std::thread::Builder::new()
-            .name(format!("xdp-recv-q{q}"))
-            .spawn(move || {
-                if let Some(c) = recv_cpu { pin_thread_to(c); }
-                xdp_receiver_thread(sock, ifl, gif, st, sd, timeout_dur)
-            })
-            .map_err(|e| format!("thread spawn: {e}"))?;
     }
 
-    // Store TX states globally for sender workers to access (legacy path only).
-    if !tx_states.is_empty() {
-        XDP_TX_STATES.set(tx_states).ok();
-        tracing::info!("[XDP TX] TX ring active on {} queue(s)", queue_count);
-    }
-
-    // Recalibrate qps_per_worker based on the number of workers actually spawned.
-    // engine/mod.rs computed initial_qps_per_worker = total_qps / concurrent, but
-    // queue_count may be < concurrent (e.g. 1-queue virtio-net with -c 8 gives 1
-    // worker instead of 8 → each worker should get total_qps/1, not total_qps/8).
+    // RSS is steered AFTER the workers are up, across the queues that actually have one.
+    // Written from `queue_count` before the loop, it spread replies over queues the loop
+    // then never bound (it stops when this node's cores are spent): those replies were
+    // dropped by the NIC and read as server loss.
+    let rss_queues = if firehose { (n_unified as u32).max(1) } else { 1 };
     if n_unified > 0 {
-        if let Some(cfg) = unified_cfg.as_ref() {
-            let total = cfg.total_qps;
-            if total > 0 {
-                let per_worker = (total / n_unified as u64).max(1);
-                cfg.qps_per_worker.store(per_worker, Ordering::Relaxed);
-                tracing::info!(
-                    "qps_per_worker recalibrated: {total}/{n_unified}={per_worker}"
-                );
-            }
+        match std::process::Command::new("ethtool")
+            .args(["-X", iface, "equal", &rss_queues.to_string()])
+            .output()
+        {
+            Ok(o) if o.status.success() => { handle.restore_rss_on_drop(iface); tracing::info!(
+                iface = %iface, rss_queues,
+                "[XDP] RSS RX steered across {} queue(s) ({} mode) for parallel draining",
+                rss_queues, if firehose { "firehose/throughput" } else { "closed-loop/latency" }
+            ) },
+            Ok(o) => tracing::warn!(
+                iface = %iface,
+                "[XDP] ethtool -X equal {} failed: {} - XDP RX may miss RSS-spread responses",
+                rss_queues, String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => tracing::warn!(iface = %iface, "[XDP] ethtool -X spawn failed: {e}"),
         }
     }
+    if n_unified < queue_count as usize && !unified_cfg.quiet {
+        eprintln!(
+            "[dnsmark] note: {} of {}'s {} queues got a worker (this NUMA node's cores are \
+             spent). RSS was narrowed to match, so no reply lands on an undrained queue, but \
+             the run uses less of the NIC than it could: widen the affinity mask.",
+            n_unified, iface, queue_count);
+    }
+    if n_unified == 0 {
+        return Err(format!("no core left for an AF_XDP worker on {iface}: the NIC-local cores are all taken by the other NIC(s) of this run"));
+    }
+    n_live.store(n_unified, Ordering::Release);
+    go.store(true, Ordering::Release);
 
+
+    started.0 = true;
     Ok(handle)
 }
 
@@ -1345,84 +1000,101 @@ pub fn iface_for_benchmark(server: std::net::IpAddr) -> String {
         .unwrap_or_else(|| "eth0".to_string())
 }
 
-/// Async wrapper: spawns the XDP sender OS thread (no receiver — XDP handles it).
-/// Uses AF_XDP TX ring when available (set by start_xdp_receive_path),
-/// otherwise falls back to sendmmsg on a regular UDP socket.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_xdp_sender_worker(
-    server_addr:      SocketAddr,
-    query_source:     Arc<dyn QuerySource>,
-    stats:            Arc<StatsCollector>,
-    shutdown:         Arc<AtomicBool>,
-    timeout_ms:       u64,
-    qps_per_worker:   Arc<AtomicU64>,
-    verbose:          bool,
-    worker_id:        usize,
-    max_outstanding:  usize,
-    global_in_flight: Arc<AtomicUsize>,
-    xdp_in_flight:    Arc<InFlight>,
-    global_id:        Arc<AtomicU16>,
-    wire_pool:        Arc<WireQueryPool>,
-    num_workers:      usize,
-) {
-    // Unified workers (spawned in start_xdp_receive_path, one per queue/core) own
-    // the whole datapath. This engine task then has nothing to do — return.
-    if XDP_UNIFIED.load(Ordering::Relaxed) {
-        return;
-    }
-
-    let _ = timeout_ms;
-    let _ = &query_source;
-    let _ = &global_id;
-
-    // AF_XDP zero-copy TX is now the DEFAULT (per-worker, lock-free): the NIC DMAs
-    // straight from the UMEM, no kernel/sendmmsg. DNSMARK_XDP_TX=0 forces the
-    // sendmmsg fallback (kernel-capped ~800k). Each worker owns a disjoint DNS-id
-    // range + a private template cursor — zero shared per-packet state, scales per core.
-    let use_xdp_tx = std::env::var("DNSMARK_XDP_TX").map(|v| v != "0").unwrap_or(true);
-    if use_xdp_tx {
-      if let Some(states) = XDP_TX_STATES.get() {
-        if !states.is_empty() {
-            let state = states[worker_id % states.len()].clone();
-            let ifl   = xdp_in_flight;
-            let gif   = global_in_flight;
-            let wp    = wire_pool;
-            let st    = stats;
-            let sd    = shutdown;
-            let qps   = qps_per_worker;
-            let sender = std::thread::spawn(move || {
-                super::super::pin_to_cpu(worker_id);
-                xdp_tx_sender_thread(state, ifl, gif, wp, worker_id, num_workers, st, sd, qps, verbose, max_outstanding);
-            });
-            tokio::task::spawn_blocking(move || { sender.join().ok(); }).await.ok();
-            return;
+/// Wait until the target answers plain kernel-UDP queries again after an AF_XDP run.
+///
+/// Closing the AF_XDP sockets and detaching the program restarts the NIC's queues, and the
+/// kernel does part of it after the process has let go: for 0.1 s (closed loop) to 0.55 s
+/// (flood) after dnsmark exited, kernel UDP queries to the target got no answer at all
+/// (measured on an X710, 32 sockets probing every 10 ms). A command chained right behind - a
+/// kernel-UDP run, dnsperf - lost its whole first window there, and a 3 s closed-loop run with
+/// the default 3 s timeout then completed nothing. So dnsmark does not return before the link
+/// answers: every probe socket answered on two rounds in a row, or `max` elapsed.
+///
+/// Returns false when it gave up. The probe queries are sent after the measurement window.
+pub fn wait_until_link_answers(server: std::net::SocketAddr, query: &[u8], max: Duration) -> bool {
+    const SOCKETS: usize = 16;
+    const ROUND: Duration = Duration::from_millis(20);
+    let socks: Vec<std::net::UdpSocket> = (0..SOCKETS).filter_map(|_| {
+        let s = std::net::UdpSocket::bind(crate::transport::wildcard_for(&server)).ok()?;
+        s.connect(server).ok()?;
+        s.set_nonblocking(true).ok()?;
+        Some(s)
+    }).collect();
+    if socks.is_empty() { return false; }
+    let deadline = Instant::now() + max;
+    let mut buf = [0u8; 2048];
+    let mut full_rounds = 0;
+    while Instant::now() < deadline {
+        for s in &socks { let _ = s.send(query); }
+        std::thread::sleep(ROUND);
+        let answered = socks.iter().filter(|s| {
+            let mut any = false;
+            while s.recv(&mut buf).is_ok() { any = true; }
+            any
+        }).count();
+        if answered == socks.len() {
+            full_rounds += 1;
+            if full_rounds == 2 { return true; }
+        } else {
+            full_rounds = 0;
         }
-      }
     }
+    false
+}
 
-    // Fallback (default): regular UDP socket + sendmmsg TX, AF_XDP RX stays active.
-    let socket = match std::net::UdpSocket::bind("0.0.0.0:0") {
-        Ok(s) => s,
-        Err(e) => { tracing::error!("XDP sender bind: {e}"); return; }
-    };
-    if let Err(e) = socket.connect(server_addr) {
-        tracing::error!("XDP sender connect: {e}"); return;
+/// Datapath threads still running. They are detached, and they flush their last batch of
+/// counters (up to 1,023 sent and 4,095 replies each) when they see the shutdown flag: the
+/// final snapshot must wait for them or it under-reports.
+static LIVE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct LiveThread;
+impl LiveThread {
+    fn enter() -> Self { LIVE_THREADS.fetch_add(1, Ordering::SeqCst); LiveThread }
+}
+impl Drop for LiveThread {
+    fn drop(&mut self) { LIVE_THREADS.fetch_sub(1, Ordering::SeqCst); }
+}
+
+/// Block until every AF_XDP datapath thread has returned, or `max` has elapsed.
+/// Returns false on timeout.
+pub fn wait_datapath_threads(max: Duration) -> bool {
+    let end = Instant::now() + max;
+    while LIVE_THREADS.load(Ordering::SeqCst) > 0 {
+        if Instant::now() >= end { return false; }
+        std::thread::sleep(Duration::from_millis(2));
     }
-    let fd = {
-        use std::os::unix::io::AsRawFd;
-        socket.as_raw_fd()
-    };
-    let ifl  = xdp_in_flight;
-    let gif  = global_in_flight;
-    let gid  = global_id;
-    let qs   = query_source;
-    let st   = stats;
-    let sd   = shutdown;
-    let qps  = qps_per_worker;
-    let sender = std::thread::spawn(move || {
-        super::super::pin_to_cpu(worker_id);
-        let _sock = socket;
-        xdp_sender_thread(fd, ifl, gif, gid, qs, st, sd, qps, verbose, max_outstanding);
-    });
-    tokio::task::spawn_blocking(move || { sender.join().ok(); }).await.ok();
+    true
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::InFlight;
+
+    #[test]
+    fn reusing_an_id_that_is_still_pending_reports_the_eviction() {
+        let t = InFlight::new();
+        assert!(!t.insert(7), "a free slot evicts nothing");
+        assert!(t.insert(7), "the unanswered query in slot 7 is reported");
+        assert!(t.take(7).is_some());
+        assert!(!t.insert(7), "an answered slot is free again");
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::InFlight;
+
+    #[test]
+    fn a_reply_is_timed_against_the_query_it_answers_or_not_at_all() {
+        let t = InFlight::new();
+        t.insert_sample(64, 10_500);
+        // The id comes round again before the first reply is back: the pending sample stays.
+        t.insert_sample(64, 10_741);
+        assert_eq!(t.take_sample(64, 10_741), None, "the reply of the later query is not a sample");
+        assert!(t.take_sample(64, 10_500).is_some(), "the slow reply is timed against its own query");
+        assert_eq!(t.take_sample(64, 10_500), None, "once");
+        // Free again: the next query with this id is sampled.
+        t.insert_sample(64, 10_900);
+        assert!(t.take_sample(64, 10_900).is_some());
+    }
 }

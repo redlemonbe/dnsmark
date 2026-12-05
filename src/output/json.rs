@@ -2,6 +2,12 @@ use crate::config::Config;
 use crate::stats::StatsSnapshot;
 
 pub fn print_json(snap: &StatsSnapshot, config: &Config) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(&json_document(snap, config))?);
+    Ok(())
+}
+
+/// The result of one run as a JSON document.
+pub fn json_document(snap: &StatsSnapshot, config: &Config) -> serde_json::Value {
     let qps_cap = if config.qps == 0 {
         serde_json::Value::String("unlimited".to_string())
     } else {
@@ -33,6 +39,9 @@ pub fn print_json(snap: &StatsSnapshot, config: &Config) -> anyhow::Result<()> {
     }));
 
     let mut notes: Vec<String> = Vec::new();
+    if let Some((sent, asked)) = crate::output::rate_shortfall(snap, config) {
+        notes.push(crate::output::rate_shortfall_note(sent, asked, config));
+    }
     if let Some(l) = lr.as_ref() {
         if l.wire_bound {
             notes.push(format!(
@@ -48,7 +57,7 @@ pub fn print_json(snap: &StatsSnapshot, config: &Config) -> anyhow::Result<()> {
         }
     }
 
-    let json = serde_json::json!({
+    serde_json::json!({
         "dnsmark_version": env!("CARGO_PKG_VERSION"),
         "host": crate::autodetect::host_info_json(config.server),
         "parameters": {
@@ -56,8 +65,8 @@ pub fn print_json(snap: &StatsSnapshot, config: &Config) -> anyhow::Result<()> {
             "port":   config.port,
             "protocol": config.protocol.as_str(),
             "concurrent": config.concurrent,
-            "qps_cap":   qps_cap,
-            "duration_secs": config.duration_secs,
+            "qps_cap":   if config.ramp { serde_json::Value::Null } else { qps_cap },
+            "duration_secs": if config.ramp { serde_json::Value::Null } else { config.duration_secs.into() },
             "timeout_ms":    config.timeout_ms,
             "mode": if config.ramp { "ramp" } else { "fixed" },
             "source": source,
@@ -65,8 +74,5 @@ pub fn print_json(snap: &StatsSnapshot, config: &Config) -> anyhow::Result<()> {
         "statistics": snap,
         "line_rate": line_rate_json,
         "notes": notes,
-    });
-
-    println!("{}", serde_json::to_string_pretty(&json)?);
-    Ok(())
+    })
 }

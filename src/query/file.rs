@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Context;
 
-use crate::dns::parse_record_type;
 use super::{QueryEntry, QuerySource};
 
 pub struct FileQuerySource {
@@ -15,16 +14,14 @@ impl FileQuerySource {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("read query file {}", path.display()))?;
-        let entries: Vec<QueryEntry> = content
-            .lines()
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(|line| {
-                let mut parts = line.split_whitespace();
-                let name = parts.next().unwrap_or("example.com").to_string();
-                let qtype_str = parts.next().unwrap_or("A");
-                QueryEntry { name, qtype: parse_record_type(qtype_str) }
-            })
-            .collect();
+        let mut entries: Vec<QueryEntry> = Vec::new();
+        for (n, line) in content.lines().enumerate() {
+            match super::parse_corpus_line(line) {
+                Ok(Some(entry)) => entries.push(entry),
+                Ok(None) => {}
+                Err(e) => anyhow::bail!("query file {}, line {}: {e}", path.display(), n + 1),
+            }
+        }
         if entries.is_empty() {
             anyhow::bail!("query file {} contains no valid entries", path.display());
         }

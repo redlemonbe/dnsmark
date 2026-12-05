@@ -4,16 +4,13 @@
 //! ─────────────
 //! For N targets (each on a distinct subnet / NIC):
 //!   - N independent `run_with_shutdown` tasks, one per NIC.
-//!   - Workers (-c) are spread evenly across NICs: NIC_i gets ceil(c / N)
-//!     workers, last NIC absorbs the remainder.
+//!   - Workers (-c) are spread evenly across NICs: each gets floor(c / N), the last one
+//!     also takes the remainder.
 //!   - Each NIC stack gets its own StatsCollector, XDP handle, UMEM, rings.
 //!     AF_XDP is explicitly per-socket; no bonding, no shared rings.
-//!   - Stats are merged at the end: totals summed, latencies averaged
-//!     (weighted by completed), per-NIC breakdown printed if --nic-stats.
-//!
-//! Backward compatibility: this module is only invoked when `config.servers`
-//! has ≥ 2 entries. Mono-NIC callers go through `run()` / `run_with_shutdown()`
-//! as before — zero code-path change.
+//!   - Stats are merged at the end: counters and rates summed, each latency percentile
+//!     the highest of the NICs' (a conservative bound: per-NIC histograms are not merged),
+//!     per-NIC breakdown printed if --nic-stats.
 
 use std::net::IpAddr;
 use std::sync::{
@@ -38,6 +35,8 @@ fn merge_snapshots(snaps: &[StatsSnapshot]) -> StatsSnapshot {
             queries_sent: 0,
             queries_completed: 0,
             queries_lost: 0,
+            timeouts: 0,
+            errors: 0,
             rcode_noerror: 0,
             rcode_nxdomain: 0,
             rcode_servfail: 0,
@@ -59,6 +58,8 @@ fn merge_snapshots(snaps: &[StatsSnapshot]) -> StatsSnapshot {
             server_rx_qps: None,
             server_rx_avg_bytes: None,
             link_mbps: None,
+            generator_nic_drops: None,
+            distinct_names: None,
             ramp_capacity: None,
         };
     }
@@ -82,6 +83,8 @@ fn merge_snapshots(snaps: &[StatsSnapshot]) -> StatsSnapshot {
         queries_sent:      total_sent,
         queries_completed: total_done,
         queries_lost:      total_lost,
+        timeouts:          snaps.iter().map(|s| s.timeouts).sum(),
+        errors:            snaps.iter().map(|s| s.errors).sum(),
         rcode_noerror:  snaps.iter().map(|s| s.rcode_noerror).sum(),
         rcode_nxdomain: snaps.iter().map(|s| s.rcode_nxdomain).sum(),
         rcode_servfail: snaps.iter().map(|s| s.rcode_servfail).sum(),
@@ -129,6 +132,11 @@ fn merge_snapshots(snaps: &[StatsSnapshot]) -> StatsSnapshot {
         },
         // Aggregate ramp capacity = sum of the per-link NIC-verified knees (each link
         // saturates its own NIC independently), not an average over the ramp-up.
+        generator_nic_drops: {
+            let d: u64 = snaps.iter().filter_map(|s| s.generator_nic_drops).sum();
+            if snaps.iter().any(|s| s.generator_nic_drops.is_some()) { Some(d) } else { None }
+        },
+        distinct_names: None,
         ramp_capacity: {
             let c: f64 = snaps.iter().filter_map(|s| s.ramp_capacity).sum();
             if c > 0.0 { Some(c) } else { None }
@@ -136,17 +144,35 @@ fn merge_snapshots(snaps: &[StatsSnapshot]) -> StatsSnapshot {
     }
 }
 
+/// Base worker count per NIC when spreading `total_c` workers across `n_nics` targets (the
+/// last NIC then gets `total_c - base * (n_nics - 1)` to absorb the remainder). Errors if
+/// there are fewer workers than targets — below that, `base` would still be clamped to a
+/// minimum of 1 regardless of how small `total_c / n_nics` truly is, so the last NIC's
+/// remainder subtraction can underflow. With no overflow-checks in the release profile that
+/// wraps silently to a huge `usize` instead of panicking on the spot, which then blows up
+/// much later and more confusingly as an allocation abort (`Vec::with_capacity` on the
+/// wrapped value) rather than a clear error naming the actual problem.
+fn base_workers_per_nic(total_c: usize, n_nics: usize) -> anyhow::Result<usize> {
+    anyhow::ensure!(
+        total_c >= n_nics,
+        "-c {total_c} is fewer workers than {n_nics} multi-NIC targets — each NIC needs at \
+         least one; pass a larger -c or fewer -s targets"
+    );
+    Ok(total_c / n_nics)
+}
+
 /// Run one independent benchmark stack per NIC, aggregate results.
 pub async fn run_multi_nic(config: Arc<Config>) -> anyhow::Result<StatsSnapshot> {
+    let cores_per_nic = (crate::transport::worker_core_count() / config.servers.len().max(1)).max(1);
     let servers   = config.servers.clone();
     let n_nics    = servers.len();
     let total_c   = config.concurrent;
 
     // Distribute workers evenly: base = total / N, last NIC gets the remainder.
-    let base_workers = (total_c / n_nics).max(1);
+    let base_workers = base_workers_per_nic(total_c, n_nics)?;
 
     if !config.quiet {
-        println!(
+        note!(config.json_output, 
             "Multi-NIC: {} NICs × ~{} workers each  (total workers = {})",
             n_nics, base_workers, total_c
         );
@@ -170,7 +196,7 @@ pub async fn run_multi_nic(config: Arc<Config>) -> anyhow::Result<StatsSnapshot>
         }.max(1);
 
         if !config.quiet {
-            println!(
+            note!(config.json_output, 
                 "  NIC[{}]: target={} iface={} workers={}",
                 idx, target, iface, workers
             );
@@ -180,20 +206,29 @@ pub async fn run_multi_nic(config: Arc<Config>) -> anyhow::Result<StatsSnapshot>
         let nic_cfg = Arc::new(Config {
             server:  target,
             servers: vec![target],
+            run_targets: config.run_targets.clone(),
             concurrent: workers,
+            edns_bufsize: config.edns_bufsize,
             // All other fields identical.
             port:              config.port,
             query_file:        config.query_file.clone(),
-            qps:               config.qps,
+            // -Q is the total across NICs: each stack gets its share.
+            qps:               config.qps.div_ceil(config.servers.len().max(1) as u64),
             duration_secs:     config.duration_secs,
             timeout_ms:        config.timeout_ms,
             threads:           config.threads,
+            // Each NIC gets its own slice of the usable cores: the stacks used to pin from
+            // core 0 of the same list, i.e. two busy threads per core on two NICs.
+            worker_threads:    config.worker_threads.or(Some(cores_per_nic)),
+            worker_core_offset: idx * cores_per_nic,
             quiet:             config.quiet,
             verbose:           config.verbose,
             stats_interval_secs: config.stats_interval_secs,
             ramp:              config.ramp,
             random:            config.random,
+            verify:            config.verify,
             random_domain:     config.random_domain.clone(),
+            verify_unique: config.verify_unique,
             random_qtype:      config.random_qtype,
             compare:           config.compare,
             protocol:          config.protocol.clone(),
@@ -201,7 +236,10 @@ pub async fn run_multi_nic(config: Arc<Config>) -> anyhow::Result<StatsSnapshot>
             csv_file:          config.csv_file.clone(),
             no_tui:            true,  // TUI only on primary; per-NIC TUIs would conflict.
             force_xdp:         config.force_xdp,
-            no_xdp:            config.no_xdp,
+            tls_insecure:      config.tls_insecure,
+            no_irq_steering:   config.no_irq_steering,
+            no_gso:            config.no_gso,
+            nic_queues:        config.nic_queues,
             max_outstanding:   config.max_outstanding,
             nic_stats:         config.nic_stats,
         });
@@ -242,22 +280,24 @@ pub async fn run_multi_nic(config: Arc<Config>) -> anyhow::Result<StatsSnapshot>
     // (NIC-verified Capacity), NOT avg_qps — which averages the whole ramp-up and reads
     // far below the knee; show the Capacity there instead.
     if config.nic_stats || !config.quiet {
-        println!("\n── Per-NIC breakdown ──────────────────────────────────");
+        // With --json, stdout carries the JSON document only.
+        let line = |s: String| if config.json_output { eprintln!("{s}") } else { println!("{s}") };
+        line("\n-- Per-NIC breakdown ---------------------------------".to_string());
         for (addr, snap) in &per_nic {
             let iface = crate::autodetect::iface_for_addr(*addr)
                 .unwrap_or_else(|| "?".to_string());
             match snap.ramp_capacity {
-                Some(cap) => println!(
-                    "  {addr} ({iface})  capacity={:.0} qps (NIC-verified knee)  p99={} µs",
+                Some(cap) => line(format!(
+                    "  {addr} ({iface})  capacity={:.0} qps (NIC-verified knee)  p99={} us",
                     cap, snap.p99_us,
-                ),
-                None => println!(
-                    "  {addr} ({iface})  sent={} done={} qps={:.0}  p99={} µs",
+                )),
+                None => line(format!(
+                    "  {addr} ({iface})  sent={} done={} qps={:.0}  p99={} us",
                     snap.queries_sent, snap.queries_completed, snap.avg_qps, snap.p99_us,
-                ),
+                )),
             }
         }
-        println!("────────────────────────────────────────────────────────");
+        line("------------------------------------------------------".to_string());
     }
 
     let snaps: Vec<_> = per_nic.into_iter().map(|(_, s)| s).collect();
@@ -275,6 +315,8 @@ mod tests {
             queries_sent:      sent,
             queries_completed: done,
             queries_lost:      sent.saturating_sub(done),
+            timeouts: 0,
+            errors: 0,
             rcode_noerror:     done,
             rcode_nxdomain:    0,
             rcode_servfail:    0,
@@ -296,6 +338,8 @@ mod tests {
             server_rx_qps: None,
             server_rx_avg_bytes: None,
             link_mbps: None,
+            generator_nic_drops: None,
+            distinct_names: None,
             ramp_capacity: None,
         }
     }
@@ -369,6 +413,33 @@ mod tests {
         assert_eq!(m.max_us, 1200);
     }
 
+    // ── base_workers_per_nic ──────────────────────────────────────────────
+
+    #[test]
+    fn base_workers_even_split() {
+        assert_eq!(base_workers_per_nic(16, 2).unwrap(), 8);
+    }
+
+    #[test]
+    fn base_workers_uneven_split_floors_the_base() {
+        // 17/2 = 8 (floor); the caller's last-NIC calc (17 - 8*1 = 9) absorbs the remainder.
+        assert_eq!(base_workers_per_nic(17, 2).unwrap(), 8);
+    }
+
+    #[test]
+    fn base_workers_exactly_one_per_nic_at_the_boundary() {
+        assert_eq!(base_workers_per_nic(3, 3).unwrap(), 1);
+    }
+
+    #[test]
+    fn base_workers_fewer_than_targets_errors_instead_of_underflowing() {
+        // This is the exact shape that used to underflow: total_c < n_nics.
+        assert!(base_workers_per_nic(1, 3).is_err());
+        assert!(base_workers_per_nic(2, 3).is_err());
+        let err = base_workers_per_nic(2, 5).unwrap_err().to_string();
+        assert!(err.contains('2') && err.contains('5'), "{err}");
+    }
+
     // ── CLI parsing (multi -s) — tested via clap's parse() ───────────────
 
     /// Verify that the Config struct correctly holds multiple servers.
@@ -378,8 +449,10 @@ mod tests {
         let s1: IpAddr = "10.10.10.2".parse().unwrap();
         let s2: IpAddr = "10.10.20.2".parse().unwrap();
         let cfg = crate::config::Config {
+            edns_bufsize: None,
             server:  s1,
             servers: vec![s1, s2],
+            run_targets: Vec::new(),
             port: 53,
             query_file: None,
             concurrent: 16,
@@ -387,12 +460,16 @@ mod tests {
             duration_secs: 30,
             timeout_ms: 3000,
             threads: 8,
+            worker_threads: None,
+            worker_core_offset: 0,
             quiet: true,
             verbose: false,
             stats_interval_secs: 1,
             ramp: false,
             random: true,
+            verify: false,
             random_domain: "bench.invalid.".into(),
+            verify_unique: false,
             random_qtype: 1,
             compare: None,
             protocol: crate::config::Protocol::Udp,
@@ -400,7 +477,10 @@ mod tests {
             csv_file: None,
             no_tui: true,
             force_xdp: false,
-            no_xdp: true,
+            tls_insecure: false,
+            no_irq_steering: true,
+            no_gso: false,
+            nic_queues: None,
             max_outstanding: 100,
             nic_stats: true,
         };

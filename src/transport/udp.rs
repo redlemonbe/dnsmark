@@ -2,91 +2,22 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::unix::io::AsRawFd;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
 
 use crate::query::{WireQueryPool, MAX_QUERY};
-use crate::stats::StatsCollector;
+use crate::stats::{LocalStats, StatsCollector};
 
-/// Datagrams received per recvmmsg(2) syscall.
-const RECV_BATCH: usize = 64;
 /// Maximum DNS-over-UDP packet size we accept.
 const MAX_MSG_SIZE: usize = 512;
 /// Timeout sweep interval.
 const TIMEOUT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
-
-// ─── Per-worker in-flight table ───────────────────────────────────────────────
-
-// Legacy per-worker open-addressed table — used only by `unified_udp_worker` (the old
-// single-thread closed loop, superseded by the dnsperf-modelled two-thread path) and its
-// unit tests. Kept for reference / the tests.
-#[allow(dead_code)]
-struct InFlight {
-    slots: Vec<(u16, u64)>, // (query_id, send_time_ns); 0 = empty
-}
-
-impl InFlight {
-    fn new(capacity: usize) -> Self {
-        let cap = capacity.next_power_of_two().max(256);
-        Self { slots: vec![(0, 0); cap] }
-    }
-
-    /// Insert a new in-flight entry.
-    ///
-    /// Returns `Some(evicted_age_us)` if the slot was occupied by a **different** id
-    /// (hash collision in flood mode). The caller must account for it as a timeout.
-    /// Returns `None` in the common case (empty slot or same id re-sent).
-    #[inline]
-    fn insert(&mut self, id: u16, now_ns: u64) -> Option<u64> {
-        let idx = (id as usize) & (self.slots.len() - 1);
-        let slot = &mut self.slots[idx];
-        let evicted = if slot.1 != 0 && slot.0 != id {
-            // Collision: a different query occupies this slot. Evict it explicitly.
-            Some(now_ns.saturating_sub(slot.1) / 1000)
-        } else {
-            None
-        };
-        *slot = (id, now_ns);
-        evicted
-    }
-
-    #[inline]
-    fn take(&mut self, id: u16, now_ns: u64) -> Option<u64> {
-        let idx = (id as usize) & (self.slots.len() - 1);
-        let slot = &mut self.slots[idx];
-        if slot.1 != 0 && slot.0 == id {
-            let rtt_ns = now_ns.saturating_sub(slot.1);
-            *slot = (0, 0);
-            Some(rtt_ns)
-        } else {
-            None
-        }
-    }
-
-    fn sweep(&mut self, now_ns: u64, timeout_ns: u64) -> Vec<u64> {
-        let mut expired = Vec::new();
-        for slot in self.slots.iter_mut() {
-            if slot.1 != 0 && now_ns.saturating_sub(slot.1) >= timeout_ns {
-                expired.push(now_ns.saturating_sub(slot.1) / 1000);
-                *slot = (0, 0);
-            }
-        }
-        expired
-    }
-
-    fn drain(&mut self, now_ns: u64) -> Vec<u64> {
-        let mut ages = Vec::new();
-        for slot in self.slots.iter_mut() {
-            if slot.1 != 0 {
-                ages.push(now_ns.saturating_sub(slot.1) / 1000);
-                *slot = (0, 0);
-            }
-        }
-        ages
-    }
-}
+/// Once the run is over, how long a worker keeps collecting replies to queries already sent
+/// (bounded by the query timeout). Without it every query in flight at the last instant was
+/// reported as lost: `lost` was about clients x max-outstanding on every run, loss or not.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 // ─── Shared (TX/RX-split) in-flight table ──────────────────────────────────────
 //
@@ -108,7 +39,12 @@ impl SharedInFlight {
     /// the 1 ns floor is far below measurement resolution.
     #[inline]
     fn insert(&self, id: u16, send_ns: u64) {
-        self.slots[id as usize].store(send_ns.max(1), Ordering::Relaxed);
+        // Only into a free slot. Past ~327 k q/s per thread the 16-bit id space wraps inside
+        // the 200 ms latency horizon; overwriting gave the older reply the newer send time,
+        // i.e. an RTT that is too short, exactly at the rates a ramp is looking for. The
+        // query that finds its slot taken is simply not sampled.
+        let _ = self.slots[id as usize]
+            .compare_exchange(0, send_ns.max(1), Ordering::Relaxed, Ordering::Relaxed);
     }
     /// Match a response `id` to its send time, returning the RTT (ns) or None if the slot
     /// was empty (already taken, or the id was reused before the response arrived).
@@ -117,286 +53,133 @@ impl SharedInFlight {
         let s = self.slots[id as usize].swap(0, Ordering::Relaxed);
         if s != 0 { Some(recv_ns.saturating_sub(s)) } else { None }
     }
-    /// Expire entries older than `timeout_ns` (sent before `now_ns - timeout_ns`); returns
-    /// how many were cleared. Used by the closed-loop recv thread to count timed-out queries
-    /// as losses and free their outstanding slots (mirrors dnsperf's process_timeouts).
-    fn sweep(&self, now_ns: u64, timeout_ns: u64) -> usize {
-        let mut n = 0;
+    /// Free the entries older than `timeout_ns` (sent before `now_ns - timeout_ns`).
+    ///
+    /// It returns nothing on purpose: in an open loop a freed slot is a latency sample that
+    /// never came back, not a loss (loss is `sent - completed`, from the rcode counts), and
+    /// the one caller dropped the count. Counting them made a reply that arrived after the
+    /// horizon both a timeout and a completion.
+    fn sweep(&self, now_ns: u64, timeout_ns: u64) {
         for s in self.slots.iter() {
             let v = s.load(Ordering::Relaxed);
-            if v != 0 && now_ns.saturating_sub(v) >= timeout_ns
-                && s.compare_exchange(v, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-            { n += 1; }
+            if v != 0 && now_ns.saturating_sub(v) >= timeout_ns {
+                let _ = s.compare_exchange(v, 0, Ordering::Relaxed, Ordering::Relaxed);
+            }
         }
-        n
     }
 }
-
-// ─── Unified worker ───────────────────────────────────────────────────────────
-//
-// Single thread: send → poll(until next send) → recv → repeat.
-// Identical structure to dnsperf's main loop:
-//   1. If send slot available (rate or outstanding): sendmsg(), timestamp BEFORE.
-//   2. poll(POLLIN, µs_until_next_send) — wakes immediately on response or at deadline.
-//   3. recvmmsg(DONTWAIT) — drain all pending.
-//   4. Sweep timeouts every 10ms.
-//
-// This eliminates the sender→receiver context-switch (+34µs) because RTT is
-// measured start-to-finish in the same thread on the same clock.
-
-#[allow(clippy::too_many_arguments, dead_code)]
-fn unified_udp_worker(
-    fd: i32,
-    wire_pool: Arc<WireQueryPool>,
-    stats: Arc<StatsCollector>,
-    shutdown: Arc<AtomicBool>,
-    qps_per_worker: Arc<AtomicU64>,
-    verbose: bool,
-    max_outstanding: usize,
-    global_in_flight: Arc<AtomicUsize>,
-    timeout_dur: Duration,
-) {
-    let timeout_ns = timeout_dur.as_nanos() as u64;
-    let base = Instant::now();
-
-    let mut in_flight = InFlight::new(max_outstanding.max(1024));
-    // #noxdp-perf: PER-WORKER in-flight gate. Was a GLOBAL atomic shared across all
-    // workers, so --max-outstanding=100 meant ~100/N_workers each (~5 on a 20-worker
-    // host) — a starved closed loop (measured 1845 qps). Per-worker matches dnsperf's
-    // per-client -q and keeps the hot path free of a contended shared atomic.
-    let mut local_inflight: usize = 0;
-    let mut next_id: u16 = rand::random();
-    let mut tmpl_idx: usize = rand::random();
-
-    let mut last_qps: u64 = 0;
-    let mut send_interval = Duration::ZERO;
-    let mut next_send = Instant::now();
-    let mut last_timeout_check = Instant::now();
-
-    let mut single_buf = [0u8; MAX_QUERY];
-
-    // recvmmsg buffers — allocated once
-    let mut flat_buf: Vec<u8> = vec![0u8; RECV_BATCH * MAX_MSG_SIZE];
-    let mut iovecs: Vec<libc::iovec> = (0..RECV_BATCH)
-        .map(|i| libc::iovec {
-            iov_base: unsafe {
-                flat_buf.as_mut_ptr().add(i * MAX_MSG_SIZE) as *mut libc::c_void
-            },
-            iov_len: MAX_MSG_SIZE,
-        })
-        .collect();
-    let mut msgs: Vec<libc::mmsghdr> = iovecs
-        .iter_mut()
-        .map(|iov| {
-            let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
-            m.msg_hdr.msg_iov = iov as *mut libc::iovec;
-            m.msg_hdr.msg_iovlen = 1;
-            m
-        })
-        .collect();
-
-    // ── pollfd for waiting on responses ──────────────────────────────────────
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-
-    loop {
-        if shutdown.load(Ordering::Relaxed) { break; }
-
-        let qps = qps_per_worker.load(Ordering::Relaxed);
-        let now = Instant::now();
-
-        // ── Update rate-limiter state ─────────────────────────────────────────
-        if qps != last_qps {
-            send_interval = if qps > 0 {
-                Duration::from_secs_f64(1.0 / qps as f64)
-            } else {
-                Duration::ZERO
-            };
-            next_send = now;
-            last_qps = qps;
-        }
-
-        // ── 1. Send if slot available ─────────────────────────────────────────
-        let outstanding_ok = if max_outstanding > 0 {
-            local_inflight < max_outstanding
-        } else {
-            true
-        };
-
-        if outstanding_ok {
-            let should_send = qps == 0 || now >= next_send;
-            if should_send {
-                // Timestamp BEFORE sendmsg — identical to dnsperf's gettimeofday() point.
-                let send_ns = base.elapsed().as_nanos() as u64;
-                let qlen = wire_pool.write_with_index(tmpl_idx, next_id, &mut single_buf);
-                tmpl_idx = tmpl_idx.wrapping_add(1);
-
-                let ret = unsafe {
-                    libc::send(fd, single_buf.as_ptr() as *const libc::c_void, qlen, libc::MSG_DONTWAIT)
-                };
-                if ret >= 0 {
-                    // insert() returns Some(_) if a different query was evicted from this
-                    // slot (flood mode, table full). Count it as a timeout — a loss, not a
-                    // completion — so `lost` reflects it and `sent == completed + lost`.
-                    if in_flight.insert(next_id, send_ns).is_some() {
-                        stats.inc_timeout();
-                        global_in_flight.fetch_sub(1, Ordering::Relaxed); local_inflight = local_inflight.saturating_sub(1);
-                    }
-                    global_in_flight.fetch_add(1, Ordering::Relaxed);
-                    local_inflight += 1;
-                    stats.inc_sent();
-                    if verbose { tracing::debug!(id = next_id, "sent query"); }
-                    next_id = next_id.wrapping_add(1);
-                    if qps > 0 {
-                        next_send += send_interval;
-                        // Cap: never burst-catch-up after a stall
-                        if next_send < now { next_send = now + send_interval; }
-                    }
-                } else {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::WouldBlock {
-                        tracing::debug!("UDP send: {}", e);
-                        stats.inc_error();
-                    }
-                }
-            }
-        }
-
-        // ── 2. poll(POLLIN, timeout = µs_until_next_send) ────────────────────
-        //
-        // This is the key: poll wakes immediately when a response arrives,
-        // so RTT = recv_time - send_time measured in the same thread.
-        // Timeout = time until next send opportunity — so we never overshoot.
-        // In unlimited mode (qps=0): poll(0) = non-blocking check.
-        {
-            let poll_us: i64 = if qps > 0 && now < next_send {
-                (next_send - now).as_micros() as i64
-            } else {
-                0
-            };
-
-            if poll_us >= 1000 {
-                // poll() resolution is ms — use it for the bulk of the wait
-                let poll_ms = (poll_us / 1000) as i32;
-                unsafe { libc::poll(&mut pfd, 1, poll_ms); }
-            } else if poll_us > 0 {
-                // Sub-ms: busy-spin until deadline or response
-                let deadline = now + Duration::from_micros(poll_us as u64);
-                loop {
-                    // Quick non-blocking recv peek
-                    let mut peek: libc::mmsghdr = unsafe { std::mem::zeroed() };
-                    let mut iov = iovecs[0];
-                    peek.msg_hdr.msg_iov = &mut iov;
-                    peek.msg_hdr.msg_iovlen = 1;
-                    let r = unsafe {
-                        libc::recvmmsg(fd, &mut peek, 1, libc::MSG_DONTWAIT as _, std::ptr::null_mut())
-                    };
-                    if r > 0 {
-                        // Got a response early — handle it immediately
-                        let recv_ns = base.elapsed().as_nanos() as u64;
-                        let len = peek.msg_len as usize;
-                        if len >= 2 {
-                            let buf = &flat_buf[0..len];
-                            let id = u16::from_be_bytes([buf[0], buf[1]]);
-                            let rcode = if len >= 4 { buf[3] & 0x0f } else { 0 };
-                            if let Some(rtt_ns) = in_flight.take(id, recv_ns) {
-                                stats.record_response(rcode, (rtt_ns / 1000).max(1));
-                                global_in_flight.fetch_sub(1, Ordering::Relaxed); local_inflight = local_inflight.saturating_sub(1);
-                            }
-                        }
-                        break;
-                    }
-                    if Instant::now() >= deadline { break; }
-                    std::hint::spin_loop();
-                }
-            }
-        }
-
-        // ── 3. Drain all pending responses ───────────────────────────────────
-        let n = unsafe {
-            libc::recvmmsg(fd, msgs.as_mut_ptr(), RECV_BATCH as libc::c_uint,
-                libc::MSG_DONTWAIT as _, std::ptr::null_mut())
-        };
-        if n > 0 {
-            let recv_ns = base.elapsed().as_nanos() as u64;
-            for i in 0..(n as usize) {
-                let len = msgs[i].msg_len as usize;
-                if len < 2 { continue; }
-                let buf = &flat_buf[i * MAX_MSG_SIZE..i * MAX_MSG_SIZE + len];
-                let id = u16::from_be_bytes([buf[0], buf[1]]);
-                let rcode = if len >= 4 { buf[3] & 0x0f } else { 0 };
-                if let Some(rtt_ns) = in_flight.take(id, recv_ns) {
-                    let rtt_us = (rtt_ns / 1000).max(1);
-                    stats.record_response(rcode, rtt_us);
-                    global_in_flight.fetch_sub(1, Ordering::Relaxed); local_inflight = local_inflight.saturating_sub(1);
-                    if verbose { tracing::debug!(id, rtt_us, rcode, "response"); }
-                }
-            }
-        }
-
-        // ── 4. Timeout sweep every 10ms ───────────────────────────────────────
-        if now.duration_since(last_timeout_check) >= TIMEOUT_CHECK_INTERVAL {
-            let now_ns = base.elapsed().as_nanos() as u64;
-            let expired = in_flight.sweep(now_ns, timeout_ns);
-            let n_exp = expired.len();
-            // A timeout is a loss (no response arrived in time): count it, but do not
-            // record it as a completion or as a latency sample. The histogram holds
-            // real response latencies only.
-            for _ in 0..n_exp {
-                stats.inc_timeout();
-            }
-            if n_exp > 0 {
-                global_in_flight.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
-                    |x| Some(x.saturating_sub(n_exp))).ok();
-                local_inflight = local_inflight.saturating_sub(n_exp);
-            }
-            last_timeout_check = now;
-        }
-    }
-
-    // ── End of run: drain in-flight ───────────────────────────────────────────
-    let now_ns = base.elapsed().as_nanos() as u64;
-    let remaining = in_flight.drain(now_ns);
-    let n_rem = remaining.len();
-    // Queries still in flight when the run ends never got a response → losses.
-    for _ in 0..n_rem {
-        stats.inc_timeout();
-    }
-    if n_rem > 0 {
-        global_in_flight.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
-            |x| Some(x.saturating_sub(n_rem))).ok();
-    }
-}
-
 
 // ─── Throughput worker (max_outstanding == 0 / flood mode) ───────────────────
 //
-// This path is active ONLY when max_outstanding == 0 (saturation/flood).
-//
-// Design: reduce syscall count per packet.
-//   Closed-loop path (latency): ~3 syscalls/pkt — send()+poll()+recvmmsg()
-//   Throughput path:            ~1/64 sendmmsg() + ~1/256 recvmmsg() = <<1/pkt
-//
-// Trade-offs (documented — do NOT use for latency measurement):
-//   - send timestamp is per-batch, not per-query → p50/p99 marked "throughput"
-//   - no poll() → recv is drained periodically, not on each response
-//   - no global_in_flight gate → local counters only, zero shared state on hot path
-//
-// The closed-loop path (max_outstanding > 0) is BIT-FOR-BIT unchanged.
+// Active only when max_outstanding == 0 (open loop). One sendmmsg per 64 queries on the
+// worker thread, a second thread draining replies with recvmmsg. No in-flight window and no
+// per-query timestamp: latency is only sampled (per batch) under --ramp. Not the mode to
+// measure latency with: that is the closed loop below.
 
 const TX_BATCH: usize = 64;         // sendmmsg batch size
+/// `UDP_SEGMENT` (linux/udp.h): the payload of one send is cut into datagrams of this size.
+const UDP_SEGMENT: u64 = 103;
+
+/// Sends a batch of prepared queries, handing each run of consecutive equal-length queries to
+/// the kernel as ONE segmented send (UDP GSO) instead of one datagram each.
+///
+/// The datagrams on the wire are the same; what changes is that the run crosses the socket,
+/// IP, queueing and driver layers once. Those layers are where a kernel-UDP run spends its
+/// time (the worker CPUs are 91-95 % in the kernel, dnsmark's own code 1-4 %). Measured, X710,
+/// 16 queues, median of 3: 4.48 -> 5.74 M q/s at 64 clients, 4.11 -> 5.38 M at 256.
+///
+/// Falls back for good, on this thread, to one datagram per query the first time the kernel
+/// or the device refuses a segmented send.
+struct SegmentedSend {
+    on: bool,
+    msgs: Vec<libc::mmsghdr>,
+    /// One control message per run: cmsghdr { len, level, type } then the u16 segment size.
+    ctl: Vec<[u64; 3]>,
+    runs: [usize; TX_BATCH],
+    /// Scratch for `runs_of`, kept here rather than built on the stack per send: it was a
+    /// kilobyte zeroed for every batch.
+    spans: [(usize, usize); TX_BATCH],
+}
+
+impl SegmentedSend {
+    fn new(on: bool) -> Self {
+        // SAFETY: mmsghdr is plain old data; all-zero is a valid (empty) value.
+        let msgs = (0..TX_BATCH).map(|_| unsafe { std::mem::zeroed() }).collect();
+        // cmsg_len = CMSG_LEN(2) = 18, cmsg_level = SOL_UDP, cmsg_type = UDP_SEGMENT.
+        let ctl = vec![[18u64, libc::SOL_UDP as u64 | (UDP_SEGMENT << 32), 0]; TX_BATCH];
+        Self { on, msgs, ctl, runs: [0; TX_BATCH], spans: [(0, 0); TX_BATCH] }
+    }
+
+    /// Runs of consecutive equal lengths in `lens`, as (start, count).
+    fn runs_of(lens: impl Iterator<Item = usize>, out: &mut [(usize, usize)]) -> usize {
+        let (mut k, mut prev) = (0usize, usize::MAX);
+        for (i, l) in lens.enumerate() {
+            if k > 0 && l == prev { out[k - 1].1 += 1; } else { out[k] = (i, 1); k += 1; }
+            prev = l;
+        }
+        k
+    }
+
+    /// Send the first `want` queries (`iovecs[i]` is query i, `plain[i]` the one-datagram
+    /// message for it). Returns how many queries the kernel took, or `sendmmsg`'s negative
+    /// return with `errno` set.
+    fn send(&mut self, fd: i32, iovecs: &mut [libc::iovec], plain: &mut [libc::mmsghdr], want: usize) -> isize {
+        if self.on {
+            let spans = &mut self.spans;
+            let k = Self::runs_of(iovecs[..want].iter().map(|v| v.iov_len), spans);
+            if k < want {
+                for (j, &(start, n)) in spans[..k].iter().enumerate() {
+                    let h = &mut self.msgs[j].msg_hdr;
+                    // SAFETY: start + n <= want <= iovecs.len().
+                    h.msg_iov = unsafe { iovecs.as_mut_ptr().add(start) };
+                    h.msg_iovlen = n as _;
+                    if n > 1 {
+                        self.ctl[j][2] = iovecs[start].iov_len as u64; // u16 at CMSG_DATA, little endian
+                        h.msg_control = self.ctl[j].as_mut_ptr() as *mut libc::c_void;
+                        h.msg_controllen = std::mem::size_of::<[u64; 3]>() as _;
+                    } else {
+                        h.msg_control = std::ptr::null_mut();
+                        h.msg_controllen = 0 as _;
+                    }
+                    self.runs[j] = n;
+                }
+                // SAFETY: the k messages point at live iovecs and control buffers owned by
+                // the caller and by self for the duration of the call.
+                let r = unsafe { libc::sendmmsg(fd, self.msgs.as_mut_ptr(), k as libc::c_uint, libc::MSG_DONTWAIT as _) };
+                if r > 0 { return self.runs[..r as usize].iter().sum::<usize>() as isize; }
+                if r == 0 { return 0; }
+                // A refusal to segment (old kernel, no checksum offload on the device, a
+                // run too large): this path does not segment, send plainly from now on. Any
+                // other error (a full buffer, a pending ICMP error on the socket) is the
+                // caller's to count, and says nothing about segmentation.
+                let refused = matches!(io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EINVAL | libc::EIO | libc::EOPNOTSUPP | libc::ENOPROTOOPT | libc::EMSGSIZE));
+                if !refused { return r as isize; }
+                self.on = false;
+            }
+        }
+        // SAFETY: `plain[..want]` each point at one live iovec.
+        (unsafe { libc::sendmmsg(fd, plain.as_mut_ptr(), want as libc::c_uint, libc::MSG_DONTWAIT as _) }) as isize
+    }
+}
+
 const FLUSH_STATS: usize = 16;      // flush local counters to Arc<StatsCollector> every N batches
 
 #[allow(clippy::too_many_arguments)]
 fn throughput_udp_tx(
-    fd: i32,
+    fds: &[i32],
     wire_pool: Arc<WireQueryPool>,
     stats: Arc<StatsCollector>,
     shutdown: Arc<AtomicBool>,
     qps_per_worker: Arc<AtomicU64>,
+    clients_total: usize,
+    gso: bool,
     track_latency: bool, // ramp: rate-pace to qps_per_worker + record send time. flood: false.
     in_flight: Arc<SharedInFlight>,
     base: Instant,
+    verify_unique: bool,
 ) {
+    let mut name_hashes: Vec<u64> = Vec::new(); // --verify-unique only
     // TX buffers (allocated once)
     let mut tx_flat: Vec<u8> = vec![0u8; TX_BATCH * MAX_QUERY];
     let mut tx_iovecs: Vec<libc::iovec> = (0..TX_BATCH)
@@ -415,9 +198,10 @@ fn throughput_udp_tx(
         })
         .collect();
 
+    let mut seg = SegmentedSend::new(gso);
     let mut local_sent: u64 = 0;
     let mut next_id:  u16   = rand::random();
-    let mut tmpl_idx: usize = rand::random();
+    let mut tmpl_idx: usize = wire_pool.new_cursor(rand::random());
     let mut batch_ctr: usize = 0;
     let mut next_batch = Instant::now();
     let mut last_qps: u64 = 0;
@@ -427,13 +211,15 @@ fn throughput_udp_tx(
         if shutdown.load(Ordering::Relaxed) { break; }
 
         // Pacing (ramp): is a batch due now?
-        let mut due = true;
-        if track_latency {
+        // -Q applies in flood mode too (it used to be honoured only under --ramp).
+        let due;
+        {
             let qps = qps_per_worker.load(Ordering::Relaxed);
             if qps != last_qps {
-                batch_interval = if qps > 0 {
-                    Duration::from_secs_f64(TX_BATCH as f64 / qps as f64)
-                } else { Duration::ZERO };
+                // `qps` is the rate of the whole run; this thread carries `fds.len()` of its
+                // `clients_total` clients and sends TX_BATCH queries at a time.
+                batch_interval = super::send_interval(qps, clients_total)
+                    .mul_f64(TX_BATCH as f64 / fds.len().max(1) as f64);
                 next_batch = Instant::now();
                 last_qps = qps;
             }
@@ -447,19 +233,35 @@ fn throughput_udp_tx(
                 let slot = &mut tx_flat[i * MAX_QUERY..(i + 1) * MAX_QUERY];
                 let qlen = wire_pool.write_with_index(tmpl_idx, next_id, slot);
                 tx_iovecs[i].iov_len  = qlen;
-                tx_msgs[i].msg_hdr.msg_iov    = &mut tx_iovecs[i] as *mut libc::iovec;
-                tx_msgs[i].msg_hdr.msg_iovlen = 1;
+                // msg_iov / msg_iovlen are set once, where tx_msgs is built: `tx_iovecs`
+                // never reallocates, and `SegmentedSend::send` writes only into its own
+                // messages. Re-posting them here was two stores per query, per batch.
                 tmpl_idx = tmpl_idx.wrapping_add(1);
                 next_id  = next_id.wrapping_add(1);
             }
 
             // Timestamp just before the send syscall (per-batch granularity in ramp mode).
             let send_ns = if track_latency { base.elapsed().as_nanos() as u64 } else { 0 };
-            let sent = unsafe {
-                libc::sendmmsg(fd, tx_msgs.as_mut_ptr(), TX_BATCH as libc::c_uint, libc::MSG_DONTWAIT as _)
-            };
+            // One batch per socket, round-robin: every client (source port) carries load.
+            let fd = fds[batch_ctr % fds.len()];
+            let sent = seg.send(fd, &mut tx_iovecs, &mut tx_msgs, TX_BATCH);
+            // Ids and names of what the kernel did not take are not consumed (they used to
+            // advance by a whole batch even on a partial send), and a refused batch is an
+            // error unless the socket buffer was simply full.
+            let unsent = TX_BATCH - sent.max(0) as usize;
+            next_id = next_id.wrapping_sub(unsent as u16);
+            tmpl_idx = tmpl_idx.wrapping_sub(unsent);
+            if sent < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
+                stats.inc_error();
+            }
             if sent > 0 {
                 local_sent += sent as u64;
+                if verify_unique {
+                    for i in 0..sent as usize {
+                        let q = &tx_flat[i * MAX_QUERY + 12..i * MAX_QUERY + tx_iovecs[i].iov_len];
+                        name_hashes.push(crate::stats::name_hash(q));
+                    }
+                }
                 if track_latency {
                     // Register each sent id with this batch's send time; the RX thread
                     // matches the response and records the RTT.
@@ -472,7 +274,7 @@ fn throughput_udp_tx(
             }
 
             batch_ctr += 1;
-            if track_latency && last_qps > 0 {
+            if last_qps > 0 {
                 next_batch += batch_interval;
                 let now = Instant::now();
                 if next_batch < now { next_batch = now; } // behind: no burst-catch-up
@@ -482,9 +284,11 @@ fn throughput_udp_tx(
         if batch_ctr % FLUSH_STATS == 0 && local_sent > 0 {
             stats.inc_sent_n(local_sent as usize);
             local_sent = 0;
+            stats.add_name_hashes(&mut name_hashes);
         }
     }
     if local_sent > 0 { stats.inc_sent_n(local_sent as usize); }
+    stats.add_name_hashes(&mut name_hashes);
 }
 
 // ─── Throughput RX worker (dedicated drain thread, paired with the TX worker) ───
@@ -494,7 +298,7 @@ fn throughput_udp_tx(
 // the TX thread floods. Blocks with a 200 ms recvmmsg timeout so it parks when idle yet
 // still polls the shutdown flag.
 fn throughput_udp_rx(
-    fd: i32,
+    fds: &[i32],
     stats: Arc<StatsCollector>,
     shutdown: Arc<AtomicBool>,
     in_flight: Arc<SharedInFlight>,
@@ -520,7 +324,9 @@ fn throughput_udp_rx(
         })
         .collect();
 
-    let mut rc = [0u64; 5];
+    // Per-thread batch (rcodes, latency samples, timeouts): the shared histogram lock is
+    // taken on flush, not once per reply (same convoy as #20 otherwise, in ramp mode).
+    let mut ls = LocalStats::new();
     let mut since_flush: usize = 0;
     let mut last_sweep = Instant::now();
     // Latency-hygiene horizon (ramp only): a slot older than this can't be a valid sample for a
@@ -534,9 +340,19 @@ fn throughput_udp_rx(
     // poll() before draining: its timeout is honoured even when zero datagrams arrive
     // (unlike recvmmsg's, which blocks forever on an empty queue), so the thread parks
     // when idle yet still polls the shutdown flag every 200 ms.
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let mut pfds: Vec<libc::pollfd> = fds.iter()
+        .map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+        .collect();
+    let mut drain_until: Option<Instant> = None;
     loop {
-        if shutdown.load(Ordering::Relaxed) { break; }
+        // Run over (TX has stopped): keep counting replies until the sockets stay silent for
+        // 20 ms or the grace period ends, so replies already on their way are not lost.
+        let stopping = shutdown.load(Ordering::Relaxed);
+        if stopping {
+            let now = Instant::now();
+            let grace = Duration::from_nanos(timeout_ns).min(DRAIN_GRACE);
+            if now >= *drain_until.get_or_insert(now + grace) { break; }
+        }
         // Sweep stale in-flight slots every 10 ms (ramp/latency only). Without it, at LOW
         // per-worker rates the 16-bit id space wraps only every several SECONDS, so the slot
         // of a lost (or pre-measurement warm-up/prime) query lingers — and a late/duplicate
@@ -546,50 +362,87 @@ fn throughput_udp_rx(
         // rate, which is why only the low/mid steps were affected).
         if track_latency && last_sweep.elapsed() >= TIMEOUT_CHECK_INTERVAL {
             let now_ns = base.elapsed().as_nanos() as u64;
-            let expired = in_flight.sweep(now_ns, lat_horizon_ns);
-            for _ in 0..expired { stats.inc_timeout(); }
+            in_flight.sweep(now_ns, lat_horizon_ns);
+            ls.flush(&stats);
             last_sweep = Instant::now();
         }
-        let pr = unsafe { libc::poll(&mut pfd, 1, 200) };
-        if pr <= 0 { continue; } // timeout / EINTR → re-check shutdown
-        let n = unsafe {
-            libc::recvmmsg(fd, rx_msgs.as_mut_ptr(), RX_BATCH as libc::c_uint,
-                libc::MSG_DONTWAIT as _, std::ptr::null_mut())
-        };
-        if n <= 0 { continue; }
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..n as usize {
-            let len = (rx_msgs[i].msg_len as usize).min(MAX_MSG_SIZE);
-            let off = i * MAX_MSG_SIZE;
-            let buf = &rx_flat[off..off + len];
-            let idx = match crate::dns::response::parse_response(buf).map(|r| r.rcode) {
-                Some(0) => 0, Some(3) => 1, Some(2) => 2, Some(5) => 3, _ => 4,
+        let wait_ms = if stopping { 20 } else { 200 };
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, wait_ms) };
+        if pr <= 0 {
+            if stopping { break; }
+            continue; // timeout / EINTR → re-check shutdown
+        }
+        for pfd in pfds.iter() {
+            // poll() reports POLLERR, POLLHUP and POLLNVAL whether or not they were asked
+            // for, and a connected UDP socket gets POLLERR from an ICMP port-unreachable.
+            // Skipping the fd without reading the error left it pending, so poll() returned
+            // at once for ever: the receive thread burned a whole core and the run reported
+            // nothing. getsockopt(SO_ERROR) consumes it.
+            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                let mut err: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: fd is one of this thread's sockets; err and len are a live c_int
+                // and its size, which is what SO_ERROR writes.
+                unsafe {
+                    libc::getsockopt(pfd.fd, libc::SOL_SOCKET, libc::SO_ERROR,
+                        &mut err as *mut libc::c_int as *mut libc::c_void, &mut len);
+                }
+                // Only what this thread actually consumed: the send path shares the fd and
+                // usually takes the error first (it returns ECONNREFUSED), and counting it
+                // on both sides would show two errors for one ICMP.
+                if err == 0 { continue; }
+                ls.inc_error();
+                static SOCK_ERR_WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SOCK_ERR_WARNED.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "[dnsmark] warning: a socket reported error {err} (an ICMP port \
+                         unreachable looks like this: nothing is listening on the target \
+                         port). Those count as errors, not as timeouts.");
+                }
+                continue;
+            }
+            if pfd.revents & libc::POLLIN == 0 { continue; }
+            let n = unsafe {
+                libc::recvmmsg(pfd.fd, rx_msgs.as_mut_ptr(), RX_BATCH as libc::c_uint,
+                    libc::MSG_DONTWAIT as _, std::ptr::null_mut())
             };
-            rc[idx] += 1;
-            if track_latency && len >= 2 {
-                let id = u16::from_be_bytes([buf[0], buf[1]]);
-                let recv_ns = base.elapsed().as_nanos() as u64;
-                if let Some(rtt_ns) = in_flight.take(id, recv_ns) {
-                    // Reject implausibly old matches (id-reuse aliases / replies past the
-                    // horizon): such a reply is an effective loss, not a latency sample.
-                    if rtt_ns <= lat_horizon_ns {
-                        stats.record_latency_us((rtt_ns / 1000).max(1));
-                    } else {
-                        stats.inc_timeout();
+            if n <= 0 { continue; }
+            let recv_ns = base.elapsed().as_nanos() as u64; // one clock read per batch
+            #[allow(clippy::needless_range_loop)]
+            for i in 0..n as usize {
+                let len = (rx_msgs[i].msg_len as usize).min(MAX_MSG_SIZE);
+                let off = i * MAX_MSG_SIZE;
+                let buf = &rx_flat[off..off + len];
+                // A datagram that is not a DNS response (too short, QR = 0) is not a completed
+                // query: it was counted as one, under "other".
+                let Some(resp) = crate::dns::response::parse_response(buf) else {
+                    ls.inc_error();
+                    continue;
+                };
+                ls.record_rcode(resp.rcode);
+                // `resp.id` is the id this datagram was parsed with; it was being read out of
+                // the buffer a second time, and the `len >= 2` guard could not be false (a
+                // parsed response is at least a 12-byte header).
+                if track_latency {
+                    if let Some(rtt_ns) = in_flight.take(resp.id, recv_ns) {
+                        // A match older than the horizon is an id-reuse alias or a very late
+                        // reply: it stays a completion (counted above) but is not a latency
+                        // sample. It is not a timeout either — it used to be counted as both.
+                        if rtt_ns <= lat_horizon_ns {
+                            ls.record_latency_us((rtt_ns / 1000).max(1));
+                        }
                     }
                 }
             }
-        }
-        since_flush += 1;
-        if since_flush >= FLUSH_STATS {
-            stats.record_rcodes(rc[0], rc[1], rc[2], rc[3], rc[4]);
-            rc = [0u64; 5];
-            since_flush = 0;
+            since_flush += 1;
+            if since_flush >= FLUSH_STATS {
+                ls.flush(&stats);
+                since_flush = 0;
+            }
         }
     }
-    if rc.iter().any(|&x| x > 0) {
-        stats.record_rcodes(rc[0], rc[1], rc[2], rc[3], rc[4]);
-    }
+    ls.flush(&stats);
 }
 
 // ─── Closed-loop datapath — dnsperf-faithful single thread per worker ────────────
@@ -603,34 +456,132 @@ fn throughput_udp_rx(
 // packet, and no second thread oversubscribing the cores. The earlier two-thread split paid
 // both of those costs and topped out ~30 % under dnsperf at saturation; this matches it. RTTs
 // past the timeout are id-reuse aliases / effective losses → counted, not put in the histogram.
+/// In-flight queries of one client socket, indexed by the 16-bit DNS id.
+///
+/// Ids are handed out sequentially, so the pending queries always lie in the id window
+/// `[oldest, oldest + window)` in send order. Expiring timeouts therefore only walks from
+/// `oldest` to the first query that is still young, instead of scanning all 65,536 slots
+/// (512 KB) of every socket on every 10 ms tick.
+struct InFlightIds {
+    /// Send timestamp (ns since the worker's `base`) per id; 0 = empty.
+    slots: Vec<u64>,
+    oldest: u16,
+    /// Number of ids in the window, 0..=65536.
+    window: u32,
+}
+
+impl InFlightIds {
+    fn new() -> Self {
+        Self { slots: vec![0u64; 65536], oldest: 0, window: 0 }
+    }
+
+    /// Record `id` as sent at `send_ns`. Ids must be tracked in increasing (wrapping) order;
+    /// gaps are allowed.
+    /// Returns true when the id space wrapped onto a query that was still pending: that
+    /// query is evicted and the caller accounts for it as a timeout.
+    #[inline]
+    fn track(&mut self, id: u16, send_ns: u64) -> bool {
+        if self.window == 0 {
+            self.oldest = id;
+        } else if self.window == 65536 {
+            // Full wrap: `id` is the oldest id itself; its slot is reused just below.
+            self.oldest = self.oldest.wrapping_add(1);
+        }
+        let slot = &mut self.slots[id as usize];
+        let evicted = *slot != 0;
+        *slot = send_ns.max(1);
+        // The window is the id SPAN from `oldest` to `id`, not a count of calls: an id that
+        // was skipped (never tracked) must not leave later queries outside the window, where
+        // `expire` would never find them.
+        self.window = id.wrapping_sub(self.oldest) as u32 + 1;
+        evicted
+    }
+
+    /// A reply for `id` arrived: its send timestamp, or None if nothing was pending.
+    #[inline]
+    fn answer(&mut self, id: u16) -> Option<u64> {
+        let slot = &mut self.slots[id as usize];
+        if *slot == 0 { return None; }
+        let sent = *slot;
+        *slot = 0;
+        Some(sent)
+    }
+
+    /// Drop every query sent at least `timeout_ns` before `now_ns`; returns how many.
+    fn expire(&mut self, now_ns: u64, timeout_ns: u64) -> usize {
+        let mut expired = 0;
+        while self.window > 0 {
+            let slot = &mut self.slots[self.oldest as usize];
+            if *slot != 0 {
+                if now_ns.saturating_sub(*slot) < timeout_ns { break; }
+                *slot = 0;
+                expired += 1;
+            }
+            self.oldest = self.oldest.wrapping_add(1);
+            self.window -= 1;
+        }
+        expired
+    }
+}
+
+/// One client of the closed loop: a connected UDP socket (its own source port, hence its own
+/// flow for the target's RSS / SO_REUSEPORT hashing) with its private in-flight table and
+/// `max_outstanding` gate.
+struct ClosedLoopClient {
+    fd: i32,
+    in_flight: InFlightIds,
+    outstanding: usize,
+    next_id: u16,
+    next_send: Instant,
+}
+
+/// Runs the closed loop for every socket in `fds` on the calling thread.
+///
+/// A client is a socket, not a thread (#20): the thread walks its clients, and for each one
+/// fills the pipe up to the gate then drains replies, exactly as the single-socket loop
+/// did. `-c 64` on 16 cores is therefore 16 threads x 4 sockets, never 64 busy threads.
 #[allow(clippy::too_many_arguments)]
 fn closed_loop_unified(
-    fd: i32,
+    fds: &[i32],
     wire_pool: Arc<WireQueryPool>,
     stats: Arc<StatsCollector>,
     shutdown: Arc<AtomicBool>,
     qps_per_worker: Arc<AtomicU64>,
+    clients_total: usize,
+    gso: bool,
     max_outstanding: usize,
     timeout_dur: Duration,
     ramp: bool,
     verbose: bool,
+    verify_unique: bool,
 ) {
     let base = Instant::now();
     let timeout_ns = timeout_dur.as_nanos() as u64;
-    // Local id-indexed in-flight table: the 16-bit DNS id is the slot index. u64 send-timestamp
-    // (ns since `base`); 0 = empty. Single-thread-owned → no atomics.
-    let mut slots: Vec<u64> = vec![0u64; 65536];
-    let mut outstanding: usize = 0;
+    let mut name_hashes: Vec<u64> = Vec::new(); // --verify-unique only
+    // Per-thread statistics batch, folded into the shared collector on the 10 ms tick below.
+    let mut ls = LocalStats::new();
+    // Single-thread-owned state → no atomics.
+    let mut clients: Vec<ClosedLoopClient> = fds.iter()
+        .map(|&fd| ClosedLoopClient {
+            fd,
+            in_flight: InFlightIds::new(),
+            outstanding: 0,
+            next_id: rand::random(),
+            next_send: Instant::now(),
+        })
+        .collect();
 
-    let mut next_id: u16 = rand::random();
-    let mut tmpl_idx: usize = rand::random();
-    let mut sbuf = [0u8; MAX_QUERY];
+    let mut tmpl_idx: usize = wire_pool.new_cursor(rand::random());
+    let mut seg = SegmentedSend::new(gso);
 
-    // Rate state. Fixed at a steady -Q run; in ramp mode the controller rewrites the target
-    // each step, so we re-read it.
+    // Rate state (per client). Fixed at a steady -Q run; in ramp mode the controller rewrites
+    // the target each step, so we re-read it.
     let mut qps = qps_per_worker.load(Ordering::Relaxed);
-    let mut step = if qps > 0 { Duration::from_secs_f64(1.0 / qps as f64) } else { Duration::ZERO };
-    let mut next_send = Instant::now();
+    let mut step = super::send_interval(qps, clients_total);
+    // Each client starts at its own point of the interval. Started together, the clients of
+    // a slow run sent in bursts of `-c` queries, and a window of a few intervals held a whole
+    // number of bursts: -Q 50 -c 64 measured 53 q/s, -Q 5 -c 8 measured 4.
+    for c in clients.iter_mut() { c.next_send += step.mul_f64(rand::random::<f64>()); }
 
     const RX_BATCH: usize = 256;
     let mut rx_flat: Vec<u8> = vec![0u8; RX_BATCH * MAX_MSG_SIZE];
@@ -649,119 +600,256 @@ fn closed_loop_unified(
         })
         .collect();
 
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    let mut last_sweep = Instant::now();
+    // TX batch buffers for the unlimited-rate refill: one sendmmsg per refill of the gate
+    // instead of one send(2) per query.
+    let mut tx_flat: Vec<u8> = vec![0u8; TX_BATCH * MAX_QUERY];
+    let mut tx_iovecs: Vec<libc::iovec> = (0..TX_BATCH)
+        .map(|i| libc::iovec {
+            iov_base: unsafe { tx_flat.as_mut_ptr().add(i * MAX_QUERY) as *mut libc::c_void },
+            iov_len:  MAX_QUERY,
+        })
+        .collect();
+    let mut tx_msgs: Vec<libc::mmsghdr> = tx_iovecs.iter_mut()
+        .map(|iov| {
+            let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            m.msg_hdr.msg_iov = iov as *mut libc::iovec;
+            m.msg_hdr.msg_iovlen = 1;
+            m
+        })
+        .collect();
 
-    while !shutdown.load(Ordering::Relaxed) {
+    let mut pfds: Vec<libc::pollfd> = fds.iter()
+        .map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+        .collect();
+    let mut last_sweep = Instant::now();
+    let mut drain_until: Option<Instant> = None;
+
+    loop {
+        // Run over: send nothing more, keep receiving until every client is drained or the
+        // grace period ends. What is still unanswered then is a real loss.
+        let stopping = shutdown.load(Ordering::Relaxed);
+        if stopping {
+            let now = Instant::now();
+            let until = *drain_until.get_or_insert(now + timeout_dur.min(DRAIN_GRACE));
+            if now >= until || clients.iter().all(|c| c.outstanding == 0) { break; }
+        }
         if ramp {
             let q = qps_per_worker.load(Ordering::Relaxed);
             if q != qps {
                 qps = q;
-                step = if q > 0 { Duration::from_secs_f64(1.0 / q as f64) } else { Duration::ZERO };
-                next_send = Instant::now();
-            }
-        }
-
-        // ── SEND: fill the pipe up to the outstanding gate (rate-limited if qps>0) ──
-        let mut did_send = false;
-        while outstanding < max_outstanding {
-            if qps > 0 && Instant::now() < next_send { break; } // not due yet
-            let id = next_id; next_id = next_id.wrapping_add(1);
-            let len = wire_pool.write_with_index(tmpl_idx, id, &mut sbuf);
-            tmpl_idx = tmpl_idx.wrapping_add(1);
-            let send_ns = base.elapsed().as_nanos() as u64; // timestamp just before send (dnsperf point)
-            let r = unsafe {
-                libc::send(fd, sbuf.as_ptr() as *const libc::c_void, len, libc::MSG_DONTWAIT)
-            };
-            if r < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::WouldBlock { stats.inc_error(); }
-                break; // sndbuf full → go drain, retry next iteration
-            }
-            slots[id as usize] = send_ns.max(1);
-            outstanding += 1;
-            stats.inc_sent();
-            did_send = true;
-            if qps > 0 {
-                next_send += step;
-                // Allow bounded catch-up: when we fall a little behind (loop/recv jitter at high
-                // per-worker rates), the while-loop sends several queued slots in a row to hold
-                // the target rate — dnsperf does the same, and it's what keeps offered ≈ -Q
-                // instead of drifting low. Only a real stall (>2 ms behind) resets the schedule
-                // so we don't unleash a huge burst; the outstanding gate bounds it regardless.
+                step = super::send_interval(q, clients_total);
                 let now = Instant::now();
-                if next_send + Duration::from_millis(2) < now { next_send = now; }
+                for c in clients.iter_mut() { c.next_send = now + step.mul_f64(rand::random::<f64>()); }
             }
         }
 
-        // ── RECV: drain replies in one batched syscall, match by id ──
-        let n = unsafe {
-            libc::recvmmsg(fd, rx_msgs.as_mut_ptr(), RX_BATCH as libc::c_uint,
-                libc::MSG_DONTWAIT as _, std::ptr::null_mut())
-        };
-        if n > 0 {
-            let recv_ns = base.elapsed().as_nanos() as u64;
-            #[allow(clippy::needless_range_loop)]
-            for i in 0..n as usize {
-                let len = (rx_msgs[i].msg_len as usize).min(MAX_MSG_SIZE);
-                if len < 4 { continue; }
-                let off = i * MAX_MSG_SIZE;
-                let buf = &rx_flat[off..off + len];
-                let id = u16::from_be_bytes([buf[0], buf[1]]);
-                let rcode = buf[3] & 0x0f;
-                let s = slots[id as usize];
-                if s != 0 {
-                    slots[id as usize] = 0;
-                    outstanding = outstanding.saturating_sub(1);
-                    let rtt_ns = recv_ns.saturating_sub(s);
-                    if rtt_ns <= timeout_ns {
-                        stats.record_response(rcode, (rtt_ns / 1000).max(1));
-                    } else {
-                        // late / id-reuse alias: count the reply, but its RTT is not a sample.
-                        match rcode {
-                            0 => stats.record_rcodes(1, 0, 0, 0, 0),
-                            3 => stats.record_rcodes(0, 1, 0, 0, 0),
-                            2 => stats.record_rcodes(0, 0, 1, 0, 0),
-                            5 => stats.record_rcodes(0, 0, 0, 1, 0),
-                            _ => stats.record_rcodes(0, 0, 0, 0, 1),
+        let mut idle = true;
+        for c in clients.iter_mut() {
+            // ── SEND: fill the pipe up to the outstanding gate ──
+            if !stopping {
+                // Refill the window with one batched send per TX_BATCH queries; a batch shares
+                // one send timestamp, taken just before the syscall. Unlimited rate: the whole
+                // gap. Paced: every query whose time has come - one at a low rate, several
+                // once the interval is shorter than a pass of this loop. (The paced path used
+                // to be one send(2) per query: a paced run, and so every ramp step, topped
+                // out well under what the same loop does unlimited.)
+                while c.outstanding < max_outstanding {
+                    let room = (max_outstanding - c.outstanding).min(TX_BATCH);
+                    let want = if qps == 0 { room } else {
+                        let now = Instant::now();
+                        if now < c.next_send { break; } // not due yet
+                        // More than 2 ms late is a stall, not jitter: restart the schedule
+                        // instead of sending the backlog as one burst. Below that the queries
+                        // that are due all go, which is what holds the offered rate at -Q.
+                        if now.duration_since(c.next_send) > Duration::from_millis(2) { c.next_send = now; }
+                        let late = now.duration_since(c.next_send).as_nanos() / step.as_nanos().max(1);
+                        (late as usize + 1).min(room)
+                    };
+                    for i in 0..want {
+                        let slot = &mut tx_flat[i * MAX_QUERY..(i + 1) * MAX_QUERY];
+                        tx_iovecs[i].iov_len = wire_pool.write_with_index(
+                            tmpl_idx.wrapping_add(i), c.next_id.wrapping_add(i as u16), slot);
+                    }
+                    let send_ns = base.elapsed().as_nanos() as u64;
+                    let sent = seg.send(c.fd, &mut tx_iovecs, &mut tx_msgs, want);
+                    if sent <= 0 {
+                        let e = io::Error::last_os_error();
+                        if e.kind() != io::ErrorKind::WouldBlock { ls.inc_error(); }
+                        break; // send buffer full: go and drain, retry on the next pass
+                    }
+                    let sent = sent as usize;
+                    for i in 0..sent {
+                        // The id space wraps every 65,536 sends of a client, which can be
+                        // sooner than the timeout. A slot still occupied then holds a query
+                        // older than a full wrap that the 10 ms sweep has not reaped yet: it is
+                        // evicted as a timeout, not overwritten (which leaked `outstanding`
+                        // and dropped the query from the statistics). A reply to it, if one
+                        // ever comes, matches whatever holds the slot by then: there is no
+                        // generation tag in a table indexed by id.
+                        if c.in_flight.track(c.next_id.wrapping_add(i as u16), send_ns) {
+                            c.outstanding = c.outstanding.saturating_sub(1);
+                            ls.add_timeouts(1);
+                        }
+                        c.outstanding += 1;
+                        if verify_unique {
+                            let q = &tx_flat[i * MAX_QUERY + 12..i * MAX_QUERY + tx_iovecs[i].iov_len];
+                            name_hashes.push(crate::stats::name_hash(q));
                         }
                     }
-                    if verbose { tracing::debug!(id, rcode, "response"); }
+                    ls.add_sent(sent as u64);
+                    // Ids and names of the unsent tail are not consumed: they go out next time.
+                    c.next_id = c.next_id.wrapping_add(sent as u16);
+                    tmpl_idx = tmpl_idx.wrapping_add(sent);
+                    idle = false;
+                    if qps > 0 { c.next_send += step.saturating_mul(sent as u32); }
+                    if sent < want { break; }
+                }
+            }
+
+            // ── RECV: drain replies in one batched syscall, match by id ──
+            let n = unsafe {
+                libc::recvmmsg(c.fd, rx_msgs.as_mut_ptr(), RX_BATCH as libc::c_uint,
+                    libc::MSG_DONTWAIT as _, std::ptr::null_mut())
+            };
+            if n > 0 {
+                idle = false;
+                let recv_ns = base.elapsed().as_nanos() as u64;
+                #[allow(clippy::needless_range_loop)]
+                for i in 0..n as usize {
+                    let len = (rx_msgs[i].msg_len as usize).min(MAX_MSG_SIZE);
+                    let off = i * MAX_MSG_SIZE;
+                    let buf = &rx_flat[off..off + len];
+                    // A reply is a DNS header with QR set (what the flood path requires too):
+                    // anything else on this socket is an error, not a completion.
+                    if len < 12 || buf[2] & 0x80 == 0 { ls.inc_error(); continue; }
+                    let id = u16::from_be_bytes([buf[0], buf[1]]);
+                    let rcode = buf[3] & 0x0f;
+                    if let Some(s) = c.in_flight.answer(id) {
+                        c.outstanding = c.outstanding.saturating_sub(1);
+                        let rtt_ns = recv_ns.saturating_sub(s);
+                        if rtt_ns <= timeout_ns {
+                            ls.record_response(rcode, (rtt_ns / 1000).max(1));
+                        } else {
+                            // late / id-reuse alias: count the reply, but its RTT is not a sample.
+                            ls.record_rcode(rcode);
+                        }
+                        if verbose { tracing::debug!(id, rcode, "response"); }
+                    }
                 }
             }
         }
 
-        // ── Timeout sweep every 10 ms: unanswered queries are losses; free their slots ──
+        // ── Every 10 ms: unanswered queries are losses (free their slots); publish stats ──
         if last_sweep.elapsed() >= TIMEOUT_CHECK_INTERVAL {
             let now_ns = base.elapsed().as_nanos() as u64;
-            let mut freed = 0usize;
-            for s in slots.iter_mut() {
-                if *s != 0 && now_ns.saturating_sub(*s) >= timeout_ns { *s = 0; freed += 1; }
+            for c in clients.iter_mut() {
+                let freed = c.in_flight.expire(now_ns, timeout_ns);
+                if freed > 0 {
+                    ls.add_timeouts(freed as u64);
+                    c.outstanding = c.outstanding.saturating_sub(freed);
+                }
             }
-            if freed > 0 {
-                for _ in 0..freed { stats.inc_timeout(); }
-                outstanding = outstanding.saturating_sub(freed);
-            }
+            ls.flush(&stats);
+            stats.add_name_hashes(&mut name_hashes);
             last_sweep = Instant::now();
         }
 
-        // ── Idle handling when nothing was sent and nothing arrived ──
-        if !did_send && n <= 0 {
-            if qps > 0 {
-                // Rate-gated: spin (no syscall) and loop — the recvmmsg at the top of the next
-                // pass drains replies promptly, so pacing stays exact AND latency stays tight. A
-                // poll() here has a 1 ms floor that throttles sub-ms pacing to ~1k q/s/worker.
+        // ── Idle handling when no client sent and nothing arrived ──
+        if idle {
+            if qps > 0 && !stopping {
+                // Rate-gated: spin (no syscall) and loop — the recvmmsg of the next pass drains
+                // replies promptly, so pacing stays exact AND latency stays tight. A poll() here
+                // has a 1 ms floor that throttles sub-ms pacing to ~1k q/s/client.
                 std::hint::spin_loop();
             } else {
-                // Unlimited, gate full, nothing arrived yet: wait for a reply (don't busy-spin).
-                unsafe { libc::poll(&mut pfd, 1, 1); }
+                // Unlimited, every gate full, nothing arrived yet: wait for a reply on any of
+                // this thread's sockets (don't busy-spin).
+                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 1); }
             }
         }
     }
+    ls.flush(&stats);
+    stats.add_name_hashes(&mut name_hashes);
 }
 
 // ─── Public async entry point ─────────────────────────────────────────────────
 
+/// Number of worker threads that drive `clients` UDP sockets.
+///
+/// One per usable physical core unless `-T` says otherwise, and never more than there are
+/// clients. `-c` counts sockets (source ports, flows); it does not create threads — a
+/// busy-polling thread per client past the core count is what made throughput collapse (#20).
+pub fn worker_threads_for(clients: usize, requested: Option<usize>, cores: usize) -> usize {
+    requested.unwrap_or(cores).max(1).min(clients.max(1))
+}
+
+/// How many of the `clients` sockets thread number `thread` owns when they are dealt
+/// round-robin over `threads` threads (sizes differ by at most one; they sum to `clients`).
+pub fn sockets_of_thread(clients: usize, threads: usize, thread: usize) -> usize {
+    clients / threads + usize::from(thread < clients % threads)
+}
+
+/// A socket bound to a source port whose replies arrive on one of the worker's own queues
+/// (see `rss.rs`). `None` when no such port can be had: the caller binds as usual.
+fn bind_on_own_queue(server: std::net::SocketAddrV4, place: &crate::rss::RxPlace) -> Option<std::net::UdpSocket> {
+    // The local address the kernel routes to this target from: it is part of the hash.
+    let probe = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    probe.connect(server).ok()?;
+    let SocketAddr::V4(local) = probe.local_addr().ok()? else { return None };
+    drop(probe);
+    let (start, mut tried) = (rand::random::<u16>(), 0u32);
+    while let Some(port) = place.port(server, *local.ip(), start, &mut tried) {
+        match std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)) {
+            Ok(socket) => return Some(socket),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn open_client_socket(server_addr: SocketAddr, place: Option<&crate::rss::RxPlace>) -> io::Result<std::net::UdpSocket> {
+    let placed = match (place, server_addr) {
+        (Some(place), SocketAddr::V4(server)) => bind_on_own_queue(server, place),
+        _ => None,
+    };
+    let socket = match placed {
+        Some(socket) => socket,
+        None => std::net::UdpSocket::bind(super::wildcard_for(&server_addr))?,
+    };
+    socket.connect(server_addr)?;
+    // SAFETY: `fd` is the live socket just created; the option value is a c_int of the
+    // advertised size, and the read-back writes into a c_int of the length it is given.
+    let asked: libc::c_int = 8 * 1024 * 1024;
+    let effective = unsafe {
+        let sz = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let fd = socket.as_raw_fd();
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &asked as *const _ as *const libc::c_void, sz);
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &asked as *const _ as *const libc::c_void, sz);
+        let mut got: libc::c_int = 0;
+        let mut len = sz;
+        let rc = libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &mut got as *mut _ as *mut libc::c_void, &mut len);
+        if rc == 0 { Some(got) } else { None }
+    };
+    // The kernel clamps to net.core.rmem_max and reports twice what it granted. A clamped
+    // receive buffer drops replies the server did send, which the run then reports as loss
+    // with no cause: say it once, at the start, rather than leaving it to be guessed.
+    if let Some(got) = effective {
+        if (got as i64) < 2 * asked as i64 {
+            static CLAMP_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !CLAMP_WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[dnsmark] note: the kernel granted {} KiB of receive buffer per socket, not the \
+                     {} KiB asked for (net.core.rmem_max). Replies can be dropped there under load and \
+                     counted as loss: sysctl -w net.core.rmem_max={}",
+                    got / 2 / 1024, asked / 1024, asked);
+            }
+        }
+    }
+    Ok(socket)
+}
+
+/// One UDP worker THREAD driving `n_sockets` clients, pinned to worker core `worker_id`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_udp_worker(
     server_addr: SocketAddr,
@@ -770,38 +858,43 @@ pub async fn run_udp_worker(
     shutdown: Arc<AtomicBool>,
     timeout_ms: u64,
     qps_per_worker: Arc<AtomicU64>,
+    clients_total: usize,
+    gso: bool,
     verbose: bool,
     worker_id: usize,
+    n_sockets: usize,
     max_outstanding: usize,
     ramp: bool,
-    global_in_flight: Arc<AtomicUsize>,
+    verify_unique: bool,
+    rx_place: Option<crate::rss::RxPlace>,
 ) {
-    let socket = match std::net::UdpSocket::bind("0.0.0.0:0") {
-        Ok(s) => s,
-        Err(e) => { tracing::error!("bind UDP socket: {}", e); return; }
-    };
-    if let Err(e) = socket.connect(server_addr) {
-        tracing::error!("connect UDP socket to {}: {}", server_addr, e);
-        return;
+    let mut sockets = Vec::with_capacity(n_sockets);
+    for _ in 0..n_sockets.max(1) {
+        match open_client_socket(server_addr, rx_place.as_ref()) {
+            Ok(s) => sockets.push(s),
+            Err(e) => {
+                // A run with fewer clients than -c is not the run that was asked for.
+                eprintln!("[dnsmark] error: cannot open a client socket to {server_addr}: {e}. Stopping the run.");
+                stats.inc_error();
+                shutdown.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
     }
-    unsafe {
-        let buf: libc::c_int = 8 * 1024 * 1024;
-        let sz = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        let fd = socket.as_raw_fd();
-        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &buf as *const _ as *const libc::c_void, sz);
-        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &buf as *const _ as *const libc::c_void, sz);
-    }
-    let fd = socket.as_raw_fd();
+    if sockets.is_empty() { return; }
+    let fds: Vec<i32> = sockets.iter().map(|s| s.as_raw_fd()).collect();
     let timeout_dur = Duration::from_millis(timeout_ms);
 
     tokio::task::spawn_blocking(move || {
-        let _sock = socket;
+        let _socks = sockets; // keep the fds open until both loops below have returned
         if max_outstanding == 0 {
             // Flood / ramp: split TX and RX across two threads so the TX thread floods at
             // full sendmmsg speed on its pinned core while a dedicated RX thread drains
             // responses promptly (accurate RTT + completion count). Draining RX in the TX
             // thread capped the ramp at ~440k (#14) and under-counted completions (#5); the
             // split lets the ramp reach the server's real saturation knee with a p50 SLO.
+            // The pair shares ONE id sequence and ONE in-flight table across the thread's
+            // sockets, so a reply is matched whichever socket it comes back on.
             let in_flight = Arc::new(SharedInFlight::new());
             let base = Instant::now(); // single clock shared by TX send_ns and RX recv_ns
             let track = ramp;
@@ -809,103 +902,245 @@ pub async fn run_udp_worker(
             let rx_stats = Arc::clone(&stats);
             let rx_shutdown = Arc::clone(&shutdown);
             let rx_timeout_ns = timeout_dur.as_nanos() as u64;
+            let rx_fds = fds.clone();
             let rx = std::thread::spawn(move || {
                 // RX floats (unpinned): it is lighter than TX and the OS keeps it off the
                 // TX core; a fixed pin would risk colliding with another worker's TX core.
-                throughput_udp_rx(fd, rx_stats, rx_shutdown, rx_if, track, base, rx_timeout_ns);
+                throughput_udp_rx(&rx_fds, rx_stats, rx_shutdown, rx_if, track, base, rx_timeout_ns);
             });
             super::pin_to_cpu(worker_id);
-            throughput_udp_tx(fd, wire_pool, stats, shutdown, qps_per_worker, track, in_flight, base);
+            throughput_udp_tx(&fds, wire_pool, stats, shutdown, qps_per_worker, clients_total, gso, track, in_flight, base,
+                verify_unique);
             let _ = rx.join();
         } else {
-            // Closed-loop / latency mode — dnsperf-faithful SINGLE thread per worker: send-fill
-            // up to the outstanding gate, then one batched recvmmsg drain, in one loop. No
-            // second thread and no shared atomics (the in-flight table + outstanding counter are
-            // locals), which is what lets it match dnsperf's saturation throughput — the old
-            // two-thread split paid a cache-line bounce per packet and oversubscribed the cores,
-            // topping out ~30 % low. `global_in_flight` unused (gate = the local outstanding).
-            let _ = &global_in_flight;
+            // Closed-loop / latency mode — dnsperf-faithful: send-fill up to the outstanding
+            // gate, then one batched recvmmsg drain, per client, in one loop on one thread. No
+            // second thread and no shared atomics (the in-flight tables + outstanding counters
+            // are locals).
             super::pin_to_cpu(worker_id);
-            closed_loop_unified(fd, wire_pool, stats, shutdown, qps_per_worker,
-                max_outstanding, timeout_dur, ramp, verbose);
+            closed_loop_unified(&fds, wire_pool, stats, shutdown, qps_per_worker, clients_total, gso,
+                max_outstanding, timeout_dur, ramp, verbose, verify_unique);
         }
     }).await.ok();
 }
 
 #[cfg(test)]
-mod inflight_tests {
+mod client_socket_tests {
     use super::*;
 
     #[test]
-    fn no_eviction_empty_slot() {
-        let mut ifl = InFlight::new(64);
-        // Insert into empty slot → no eviction
-        let evicted = ifl.insert(42, 1000);
-        assert!(evicted.is_none(), "empty slot must not evict");
-    }
-
-    #[test]
-    fn no_eviction_same_id_retry() {
-        let mut ifl = InFlight::new(64);
-        ifl.insert(42, 1_000_000); // t=1ms (never use 0 — sentinel for "empty")
-        // Same id re-sent (retry) → no eviction
-        let evicted = ifl.insert(42, 2_000_000);
-        assert!(evicted.is_none(), "same-id re-insert must not count as eviction");
-        // take should use the latest timestamp
-        let rtt = ifl.take(42, 3_000_000).unwrap();
-        assert_eq!(rtt, 1_000_000, "rtt = 3ms - 2ms = 1ms in ns");
-    }
-
-    #[test]
-    fn eviction_collision_flood_mode() {
-        // Table size 256; id 0 and id 256 map to slot 0 (x & 255).
-        // Use non-zero timestamps — 0 is the "empty" sentinel.
-        let mut ifl = InFlight::new(256);
-        ifl.insert(0, 1_000_000); // slot 0 ← id=0 at t=1ms
-        // id 256 collides at t=3ms → evicts id 0, age = (3ms-1ms) = 2ms = 2000µs
-        let evicted = ifl.insert(256, 3_000_000);
-        assert!(evicted.is_some(), "collision must return evicted age");
-        assert_eq!(evicted.unwrap(), 2000, "evicted age: (3ms-1ms)/1µs = 2000µs");
-        // id 0 gone
-        assert!(ifl.take(0, 4_000_000).is_none(), "evicted id must not be takeable");
-        // id 256 present
-        assert!(ifl.take(256, 4_000_000).is_some(), "new id must be present");
-    }
-
-    #[test]
-    fn controlled_rate_zero_eviction() {
-        // Sequential ids 1..=64 (skip 0, sentinel), table=1024 → no collisions.
-        let mut ifl = InFlight::new(1024);
-        for id in 1u16..=64 {
-            let evicted = ifl.insert(id, id as u64 * 1_000_000);
-            assert!(evicted.is_none(), "sequential ids must not collide (id={})", id);
-        }
-        for id in 1u16..=64 {
-            assert!(ifl.take(id, 100_000_000).is_some(), "id {} must be present", id);
+    fn a_placed_socket_is_bound_to_a_port_that_hashes_to_its_own_queue() {
+        // Loopback has no RSS: the map is given, and the test checks the port that was bound.
+        let key: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        let map = std::sync::Arc::new(crate::rss::RssMap::for_tests(key, (0..128u32).map(|i| i % 8).collect()));
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(addr) = server.local_addr().unwrap() else { unreachable!() };
+        for queue in [0u32, 5] {
+            let place = crate::rss::RxPlace { map: map.clone(), queues: vec![queue] };
+            let client = open_client_socket(SocketAddr::V4(addr), Some(&place)).unwrap();
+            let SocketAddr::V4(local) = client.local_addr().unwrap() else { unreachable!() };
+            assert_eq!(map.queue_for(*addr.ip(), *local.ip(), addr.port(), local.port()), queue);
         }
     }
 
     #[test]
-    fn drain_returns_all_ages() {
-        let mut ifl = InFlight::new(64);
-        ifl.insert(1, 1_000_000); // t=1ms
-        ifl.insert(2, 2_000_000); // t=2ms
-        let ages = ifl.drain(5_000_000); // t=5ms
-        assert_eq!(ages.len(), 2, "both entries must be drained");
-        // Slots cleared — take must return None
-        assert!(ifl.take(1, 6_000_000).is_none());
-        assert!(ifl.take(2, 6_000_000).is_none());
+    fn a_client_socket_reaches_an_ipv6_target_as_well_as_an_ipv4_one() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(server) = std::net::UdpSocket::bind(bind) else { continue }; // no IPv6 here
+            server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let client = open_client_socket(server.local_addr().unwrap(), None).expect(bind);
+            client.send(b"ping").expect(bind);
+            let mut buf = [0u8; 8];
+            assert_eq!(server.recv(&mut buf).expect(bind), 4);
+        }
+    }
+}
+
+#[cfg(test)]
+mod segmented_send_tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_queries_of_one_length_form_one_run() {
+        let mut out = [(0usize, 0usize); TX_BATCH];
+        let k = SegmentedSend::runs_of([40usize, 40, 40, 41, 40, 40].into_iter(), &mut out);
+        assert_eq!(&out[..k], &[(0, 3), (3, 1), (4, 2)]);
+        assert_eq!(SegmentedSend::runs_of(std::iter::empty(), &mut out), 0);
+    }
+
+    /// Over loopback: every query of a segmented batch arrives as its own datagram, intact.
+    #[test]
+    fn a_segmented_batch_arrives_as_one_datagram_per_query() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        let lens = [30usize, 30, 30, 30, 33, 30, 30];
+        let mut flat = vec![0u8; lens.len() * MAX_QUERY];
+        for (i, &l) in lens.iter().enumerate() {
+            for b in &mut flat[i * MAX_QUERY..i * MAX_QUERY + l] { *b = i as u8 + 1; }
+        }
+        let mut iov: Vec<libc::iovec> = lens.iter().enumerate().map(|(i, &l)| libc::iovec {
+            iov_base: unsafe { flat.as_mut_ptr().add(i * MAX_QUERY) as *mut libc::c_void }, iov_len: l,
+        }).collect();
+        let mut plain: Vec<libc::mmsghdr> = iov.iter_mut().map(|v| {
+            let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            m.msg_hdr.msg_iov = v as *mut libc::iovec; m.msg_hdr.msg_iovlen = 1; m
+        }).collect();
+        let mut seg = SegmentedSend::new(true);
+        let sent = seg.send(tx.as_raw_fd(), &mut iov, &mut plain, lens.len());
+        assert_eq!(sent, lens.len() as isize);
+        let mut got: Vec<(usize, u8)> = Vec::new();
+        let mut buf = [0u8; 600];
+        for _ in 0..lens.len() {
+            let n = rx.recv(&mut buf).expect("a datagram per query");
+            assert!(buf[..n].iter().all(|&b| b == buf[0]), "one query per datagram, not a mix");
+            got.push((n, buf[0]));
+        }
+        got.sort_by_key(|&(_, tag)| tag);
+        let want: Vec<(usize, u8)> = lens.iter().enumerate().map(|(i, &l)| (l, i as u8 + 1)).collect();
+        assert_eq!(got, want);
+    }
+}
+
+#[cfg(test)]
+mod thread_plan_tests {
+    use super::*;
+
+    #[test]
+    fn more_clients_than_cores_never_means_more_threads_than_cores() {
+        for cores in [1usize, 4, 16, 64] {
+            for clients in 1usize..=300 {
+                let t = worker_threads_for(clients, None, cores);
+                assert!(t >= 1 && t <= cores && t <= clients, "c={clients} cores={cores} -> {t}");
+            }
+        }
+        assert_eq!(worker_threads_for(64, None, 16), 16);
+        assert_eq!(worker_threads_for(128, None, 16), 16);
+        assert_eq!(worker_threads_for(8, None, 16), 8);
     }
 
     #[test]
-    fn sweep_expires_old_entries() {
-        let mut ifl = InFlight::new(64);
-        ifl.insert(10, 1_000_000); // t=1ms
-        ifl.insert(11, 3_000_000); // t=3ms
-        // sweep at t=6ms, timeout=4ms → id10 (age 5ms ≥ 4ms) expires; id11 (age 3ms) survives
-        let expired = ifl.sweep(6_000_000, 4_000_000);
-        assert_eq!(expired.len(), 1, "one entry must expire");
-        assert_eq!(expired[0], 5000, "age = (6ms-1ms) = 5000µs");
-        assert!(ifl.take(11, 7_000_000).is_some(), "non-expired entry must remain");
+    fn an_explicit_thread_count_is_honoured_up_to_the_number_of_clients() {
+        assert_eq!(worker_threads_for(64, Some(4), 16), 4);
+        assert_eq!(worker_threads_for(2, Some(4), 16), 2);
+        assert_eq!(worker_threads_for(64, Some(0), 16), 1);
+    }
+
+    #[test]
+    fn every_client_gets_exactly_one_socket_whatever_the_thread_count() {
+        for threads in 1usize..=64 {
+            for clients in threads..=300 {
+                let per: Vec<usize> = (0..threads).map(|t| sockets_of_thread(clients, threads, t)).collect();
+                assert_eq!(per.iter().sum::<usize>(), clients);
+                assert!(per.iter().all(|&n| n >= 1));
+                assert!(per.iter().max().unwrap() - per.iter().min().unwrap() <= 1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod in_flight_ids_tests {
+    use super::*;
+
+    /// Reference behaviour: the full-table scan the window walk replaces.
+    fn scan_expire(slots: &mut [u64], now_ns: u64, timeout_ns: u64) -> usize {
+        let mut n = 0;
+        for s in slots.iter_mut() {
+            if *s != 0 && now_ns.saturating_sub(*s) >= timeout_ns { *s = 0; n += 1; }
+        }
+        n
+    }
+
+    #[test]
+    fn a_lost_query_times_out_exactly_once_and_only_after_the_timeout() {
+        let mut t = InFlightIds::new();
+        assert!(!t.track(10, 1_000));
+        assert!(!t.track(11, 2_000));
+        assert!(!t.track(12, 3_000));
+        assert_eq!(t.answer(11), Some(2_000)); // 10 and 12 are never answered
+        assert_eq!(t.expire(1_500, 1_000), 0, "nothing is old enough yet");
+        assert_eq!(t.expire(2_500, 1_000), 1, "only id 10 has aged out");
+        assert_eq!(t.answer(10), None, "a late reply to an expired query matches nothing");
+        assert_eq!(t.expire(4_000, 1_000), 1, "then id 12");
+        assert_eq!(t.expire(9_000, 1_000), 0, "and never twice");
+    }
+
+    #[test]
+    fn expiring_by_window_walk_frees_exactly_what_a_full_scan_would() {
+        let mut t = InFlightIds::new();
+        let mut reference = vec![0u64; 65536];
+        let mut id: u16 = 65_000; // start near the end so the run crosses the id wrap
+        let mut now: u64 = 1;
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
+        let timeout = 5_000;
+        let (mut freed, mut freed_ref) = (0usize, 0usize);
+        for step in 0..200_000u32 {
+            now += next() % 40;
+            let evicted = t.track(id, now);
+            assert_eq!(evicted, reference[id as usize] != 0);
+            reference[id as usize] = now;
+            // answer ~90 % of the recent queries, leave the rest to time out
+            if next() % 10 != 0 {
+                let back = (next() % 8) as u16;
+                let rid = id.wrapping_sub(back);
+                let got = t.answer(rid);
+                let want = std::mem::take(&mut reference[rid as usize]);
+                assert_eq!(got.unwrap_or(0), want);
+            }
+            id = id.wrapping_add(1);
+            if step % 97 == 0 {
+                freed += t.expire(now, timeout);
+                freed_ref += scan_expire(&mut reference, now, timeout);
+                assert_eq!(freed, freed_ref, "step {step}");
+                assert_eq!(t.slots, reference, "step {step}");
+            }
+        }
+        assert!(freed > 1_000, "the scenario must actually exercise timeouts ({freed})");
+    }
+
+    #[test]
+    fn a_skipped_id_does_not_hide_later_queries_from_expiry() {
+        let mut t = InFlightIds::new();
+        t.track(10, 1_000);
+        // id 11 was consumed by a send that failed: never tracked
+        t.track(12, 1_000);
+        assert_eq!(t.expire(5_000, 1_000), 2, "both lost queries must time out");
+        assert_eq!(t.window, 0);
+        t.track(13, 6_000);
+        assert_eq!(t.expire(9_000, 1_000), 1);
+    }
+
+    #[test]
+    fn wrapping_the_id_space_onto_a_pending_query_evicts_it() {
+        let mut t = InFlightIds::new();
+        assert!(!t.track(7, 100)); // never answered
+        let mut id: u16 = 8;
+        for _ in 0..65_535u32 {
+            assert!(!t.track(id, 200));
+            assert!(t.answer(id).is_some());
+            id = id.wrapping_add(1);
+        }
+        assert_eq!(id, 7);
+        assert!(t.track(7, 300), "the stale query in slot 7 is reported as evicted");
+        assert_eq!(t.answer(7), Some(300));
+    }
+}
+
+#[cfg(test)]
+mod shared_in_flight_tests {
+    use super::SharedInFlight;
+
+    #[test]
+    fn a_pending_query_keeps_its_send_time_when_its_id_is_reused() {
+        let t = SharedInFlight::new();
+        t.insert(42, 1_000);
+        t.insert(42, 9_000); // the id wrapped before the first reply came back
+        assert_eq!(t.take(42, 10_000), Some(9_000), "RTT is measured from the first send");
+        assert_eq!(t.take(42, 11_000), None, "the second query was not sampled");
+        t.insert(42, 12_000);
+        assert_eq!(t.take(42, 12_500), Some(500), "a freed slot is usable again");
     }
 }

@@ -4,7 +4,7 @@ const MAX_DOUBLINGS: u32 = 20;
 /// generator jitter) keeps flipping the bracket bound so it never tightens. On hit we stop and
 /// report the tightest bracket seen — the run always terminates.
 const MAX_BISECT: u32 = 14;
-const START_QPS: u64 = 100_000;
+pub(crate) const START_QPS: u64 = 100_000;
 /// The p50 SLO is **auto-calculated from the measured latency floor**, never hardcoded —
 /// a fixed 1 ms is wrong the moment the baseline RTT exceeds it (a kernel/VM resolver, or a
 /// real path with switches + a router: the kernel-UDP generator floor alone is ~2-3 ms, so a
@@ -16,12 +16,13 @@ const START_QPS: u64 = 100_000;
 const SLO_FACTOR: f64 = 3.0;
 const SLO_MARGIN_US: u64 = 1_000;
 
-#[derive(PartialEq)]
 enum Phase { Exp, Bisect }
 
 pub struct RampController {
     pub current_qps: u64,
     last_stable_qps: u64,
+    last_stable_served: u64, // what that target actually delivered
+    lo_served: u64, // what the sustained bound `lo` actually delivered
     doublings: u32,
     phase: Phase,
     lo: u64, // highest sustained target
@@ -36,6 +37,8 @@ impl RampController {
         Self {
             current_qps: START_QPS,
             last_stable_qps: 0,
+            last_stable_served: 0,
+            lo_served: 0,
             doublings: 0,
             phase: Phase::Exp,
             lo: 0,
@@ -59,6 +62,29 @@ impl RampController {
         (self.lo, self.hi)
     }
 
+    /// Rate actually delivered at the sustained bound `lo`. The bracket is in TARGET rates, and
+    /// on the kernel closed loop a target passes when 80 % of it is delivered: `lo` may sit up
+    /// to 25 % above anything the target served. This is the served figure that goes with it.
+    pub fn sustained_served(&self) -> u64 {
+        self.lo_served
+    }
+
+    /// Human-readable progress for the per-step log line: phase name plus, once bisecting,
+    /// how many of the hard-capped `MAX_BISECT` steps have been used. Bisection legitimately
+    /// probes both above and below the bracket midpoint each step, so the offered target does
+    /// NOT move monotonically even while converging correctly — without an explicit step
+    /// counter that reads as "stuck" or "oscillating" to a human watching, rather than the
+    /// normal, mathematically-guaranteed-to-terminate halving it actually is.
+    pub fn progress(&self) -> String {
+        match self.phase {
+            Phase::Exp => format!("ranging, doubling {}/{}", self.doublings, MAX_DOUBLINGS),
+            Phase::Bisect => format!(
+                "bisecting {}/{}, bracket [{};{}]",
+                self.bisect_steps, MAX_BISECT, self.lo, self.hi
+            ),
+        }
+    }
+
     fn converged(&self) -> bool {
         // Stop bisecting once the bracket is within 5 % of the sustained bound. The small
         // absolute floor (5 k) only prevents endless halving at very low knees; it must NOT
@@ -70,7 +96,10 @@ impl RampController {
 
     /// Called once per step. `achieved_qps` = QPS the generator actually sent in the
     /// paced window; `p50_us` = median round-trip latency that window.
-    /// Returns (new_target_qps, saturated, max_sustainable_qps).
+    /// Returns (new_target_qps, saturated). The third value this used to return, a
+    /// "max sustainable qps", was dropped by every one of its callers: the figure the report
+    /// needs is the peak actually served, which the engine tracks itself, and the knee's
+    /// bounds come from `bracket()`.
     ///
     /// A step is "sustained" when the median latency stayed under the auto SLO — and, in kernel-UDP
     /// mode, ALSO when the datapath delivered ≥80 % of the target (`offer_ok`). Gating on the
@@ -84,13 +113,15 @@ impl RampController {
     /// fallback to the last power of two. Phase 2 is also hard-capped at
     /// `MAX_BISECT` steps so a noisy oracle can never hunt forever; it then
     /// returns the tightest bracket found.
-    pub fn advance(&mut self, achieved_qps: u64, p50_us: u64) -> (u64, bool, u64) {
+    pub fn advance(&mut self, achieved_qps: u64, p50_us: u64) -> (u64, bool) {
         // Track the latency floor → the auto SLO is relative to it.
         if p50_us > 0 && (self.baseline_us == 0 || p50_us < self.baseline_us) {
             self.baseline_us = p50_us;
         }
         let offer_ok   = achieved_qps >= (self.current_qps as f64 * 0.80) as u64;
-        let latency_ok = p50_us <= self.threshold_us();
+        // p50 == 0 means the step recorded no reply at all: that is a dead target, not a
+        // latency under the SLO.
+        let latency_ok = p50_us > 0 && p50_us <= self.threshold_us();
         // Kernel-UDP is a GATED CLOSED LOOP: the offered rate tracks the target until the
         // generator's kernel-recv (or the server) can't keep up, and the shallow in-flight keeps
         // p50 pinned at the floor even past that point — so latency alone never trips and the Exp
@@ -107,31 +138,33 @@ impl RampController {
             Phase::Exp => {
                 if ok {
                     self.last_stable_qps = self.current_qps;
+                    self.last_stable_served = achieved_qps;
                     self.doublings += 1;
                     if self.doublings >= MAX_DOUBLINGS {
-                        return (self.current_qps, true, self.current_qps);
+                        return (self.current_qps, true);
                     }
                     self.current_qps = self.current_qps.saturating_mul(2);
-                    (self.current_qps, false, 0)
+                    (self.current_qps, false)
                 } else {
                     self.lo = self.last_stable_qps;
+                    self.lo_served = self.last_stable_served;
                     self.hi = self.current_qps;
                     self.phase = Phase::Bisect;
                     if self.converged() {
-                        return (self.lo.max(1), true, self.lo);
+                        return (self.lo.max(1), true);
                     }
                     self.current_qps = self.lo + (self.hi - self.lo) / 2;
-                    (self.current_qps, false, 0)
+                    (self.current_qps, false)
                 }
             }
             Phase::Bisect => {
-                if ok { self.lo = self.current_qps; } else { self.hi = self.current_qps; }
+                if ok { self.lo = self.current_qps; self.lo_served = achieved_qps; } else { self.hi = self.current_qps; }
                 self.bisect_steps += 1;
                 if self.converged() || self.bisect_steps >= MAX_BISECT {
-                    return (self.lo.max(1), true, self.lo);
+                    return (self.lo.max(1), true);
                 }
                 self.current_qps = self.lo + (self.hi - self.lo) / 2;
-                (self.current_qps, false, 0)
+                (self.current_qps, false)
             }
         }
     }
@@ -153,7 +186,7 @@ mod tests {
         loop {
             let target = ctrl.current_qps;
             let (achieved, p50) = oracle(target);
-            let (_next, saturated, _max) = ctrl.advance(achieved, p50);
+            let (_next, saturated) = ctrl.advance(achieved, p50);
             steps += 1;
             if saturated {
                 let (lo, hi) = ctrl.bracket();
@@ -177,6 +210,17 @@ mod tests {
         // ~1.25× before failing), never a multi-ceiling phantom target.
         assert!((CEIL..CEIL * 2).contains(&lo), "knee lo={lo} off vs ceiling {CEIL}");
         assert!(hi < CEIL * 2, "hi={hi} runaway above ceiling {CEIL}");
+    }
+
+    /// The bracket is in target rates; with the 80 % delivery gate its lower bound can exceed
+    /// what was served. The served figure reported next to it must not.
+    #[test]
+    fn the_sustained_bound_is_reported_with_what_it_actually_served() {
+        const CEIL: u64 = 500_000;
+        let mut ctrl = RampController::new(false);
+        let (_steps, lo, _hi) = run_to_saturation(&mut ctrl, 30, |target| (target.min(CEIL), 40));
+        assert!(lo > CEIL, "this case needs a target bound above the ceiling, got {lo}");
+        assert_eq!(ctrl.sustained_served(), CEIL);
     }
 
     /// Clean latency cliff: the server offers any target but p50 explodes past a knee. The
@@ -222,5 +266,58 @@ mod tests {
         // It climbed the full exponential run (only the MAX_DOUBLINGS cap stops it) instead of
         // false-saturating on the low offered rate at the first step, as kernel gating would.
         assert_eq!(steps, MAX_DOUBLINGS, "XDP ramp did not climb (offer gate leaked into XDP)");
+    }
+
+    /// The bracket width MUST exactly halve every Bisect step regardless of the oracle's ok/not-ok
+    /// outcome — that is what actually guarantees termination within MAX_BISECT steps (not luck).
+    /// A noisy oracle that flips its answer every call is deliberately adversarial: if halving ever
+    /// depended on the oracle being "right", this would be the input that breaks it.
+    #[test]
+    fn bracket_width_halves_every_bisect_step_even_under_noise() {
+        let mut ctrl = RampController::new(false);
+        let mut n = 0u32;
+        // Reach Bisect phase first (Exp phase, clean oracle up to a knee).
+        const KNEE: u64 = 4_000_000;
+        loop {
+            let target = ctrl.current_qps;
+            let (_next, saturated) = ctrl.advance(target.min(KNEE), 40);
+            if saturated || ctrl.bracket().1 > 0 { break; }
+        }
+        let mut prev_width = ctrl.bracket().1.saturating_sub(ctrl.bracket().0);
+        for _ in 0..MAX_BISECT {
+            let target = ctrl.current_qps;
+            n += 1;
+            let noisy_achieved = if n % 2 == 0 { target } else { target / 3 }; // adversarial flip
+            let (_next, saturated) = ctrl.advance(noisy_achieved, 40);
+            let (lo, hi) = ctrl.bracket();
+            let width = hi.saturating_sub(lo);
+            assert!(
+                width <= prev_width / 2 + 1,
+                "bracket did not halve: prev={prev_width} now={width}"
+            );
+            prev_width = width;
+            if saturated { return; } // terminated within MAX_BISECT — expected, not a failure
+        }
+    }
+
+    /// progress() must report the phase name and stay within the documented step bounds — it's
+    /// purely a display helper, but a wrong/panicking format would make the per-step log line
+    /// (the thing meant to reassure a user that a long ramp is progressing, not stuck) itself
+    /// misleading or crash the run.
+    #[test]
+    fn progress_reports_phase_and_bounded_step_count() {
+        let mut ctrl = RampController::new(false);
+        assert!(ctrl.progress().starts_with("ranging"), "{}", ctrl.progress());
+        // Drive into Bisect phase.
+        const KNEE: u64 = 2_000_000;
+        loop {
+            let target = ctrl.current_qps;
+            let (_next, saturated) = ctrl.advance(target.min(KNEE), 40);
+            if saturated { return; } // converged during Exp→Bisect transition itself: fine
+            if ctrl.progress().starts_with("bisecting") { break; }
+        }
+        let p = ctrl.progress();
+        assert!(p.contains("bisecting"), "{p}");
+        assert!(p.contains('['), "expected a bracket in {p}");
     }
 }

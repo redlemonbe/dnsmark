@@ -1,20 +1,3 @@
-#[allow(dead_code)]
-pub struct AutoConfig {
-    pub cpus: usize,
-    pub mem_mb: u64,
-    /// True if an `AF_XDP` socket can be *opened*. This is a capability hint, **not** a
-    /// guarantee that XDP attach will succeed (a container, missing BPF privileges, or a
-    /// virtual interface can still fail later) — `--xdp` falls back / errors clearly if so.
-    pub af_xdp_socket_available: bool,
-}
-
-pub fn detect() -> AutoConfig {
-    let cpus = num_cpus::get();
-    let mem_mb = read_proc_meminfo_avail_mb();
-    let af_xdp_socket_available = probe_xdp_support();
-    AutoConfig { cpus, mem_mb, af_xdp_socket_available }
-}
-
 fn read_topo(cpu_id: usize, file: &str) -> Option<usize> {
     std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu_id}/topology/{file}"))
         .ok()?
@@ -66,21 +49,6 @@ pub fn physical_cores() -> Vec<usize> {
     cores
 }
 
-fn read_proc_meminfo_avail_mb() -> u64 {
-    let content = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: u64 = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            return kb / 1024;
-        }
-    }
-    0
-}
-
 pub fn read_proc_meminfo_total_and_avail_kb() -> (u64, u64) {
     let content = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let mut total = 0u64;
@@ -103,15 +71,15 @@ pub fn read_proc_meminfo_total_and_avail_kb() -> (u64, u64) {
     (total, avail)
 }
 
-fn probe_xdp_support() -> bool {
-    // AF_XDP = 44 on Linux
-    let fd = unsafe { libc::socket(44, libc::SOCK_RAW, 0) };
-    if fd >= 0 {
-        unsafe { libc::close(fd) };
-        true
-    } else {
-        false
-    }
+/// True if an `AF_XDP` socket can be *opened*: a capability hint for the `--xdp` guard, not a
+/// guarantee that the attach will succeed (a container, missing BPF privileges or a virtual
+/// interface can still fail later, with their own message).
+#[cfg(feature = "xdp")]
+pub fn af_xdp_socket_available() -> bool {
+    // SAFETY: plain socket(2) / close(2) on a descriptor this function owns.
+    let fd = unsafe { libc::socket(44 /* AF_XDP */, libc::SOCK_RAW, 0) };
+    if fd >= 0 { unsafe { libc::close(fd) }; }
+    fd >= 0
 }
 
 /// Returns the NUMA node of a logical CPU ID by reading sysfs topology links.
@@ -158,22 +126,29 @@ pub fn iface_for_addr(addr: std::net::IpAddr) -> Option<String> {
             return None;
         }
     };
-    let mut default_iface: Option<String> = None;
-    for line in content.lines().skip(1) {
+    route_iface(&content, v4)
+}
+
+/// The interface of the most specific route of a `/proc/net/route` table that covers `v4`
+/// (longest prefix; the table is not sorted that way, so the first match is not the answer:
+/// with `10.0.0.0/8 -> eth0` listed before `10.1.2.0/24 -> eth1`, 10.1.2.5 leaves by eth1).
+/// Routes that are down or of type reject, and lines that do not parse, are skipped.
+pub fn route_iface(table: &str, v4: u32) -> Option<String> {
+    const RTF_UP: u32 = 0x1;
+    const RTF_REJECT: u32 = 0x200;
+    let mut best: Option<(u32, &str)> = None;
+    for line in table.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 { continue; }
-        let iface = cols[0];
-        let dest = u32::from_be(u32::from_str_radix(cols[1], 16).unwrap_or(u32::MAX));
-        let mask = u32::from_be(u32::from_str_radix(cols[7], 16).unwrap_or(0));
-        if dest == 0 && mask == 0 {
-            default_iface = Some(iface.to_string());
-            continue;
-        }
-        if (v4 & mask) == (dest & mask) {
-            return Some(iface.to_string());
-        }
+        if cols.len() < 8 { continue; } // the mask is column 8
+        let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+        let (Some(dest), Some(flags), Some(mask)) = (hex(cols[1]), hex(cols[3]), hex(cols[7])) else { continue };
+        let (dest, mask) = (u32::from_be(dest), u32::from_be(mask));
+        if flags & RTF_UP == 0 || flags & RTF_REJECT != 0 { continue; }
+        if (v4 & mask) != (dest & mask) { continue; }
+        let len = mask.count_ones();
+        if best.is_none_or(|(l, _)| len > l) { best = Some((len, cols[0])); }
     }
-    default_iface
+    best.map(|(_, iface)| iface.to_string())
 }
 
 /// All logical CPUs (incl. HT siblings) belonging to NUMA `node`, from
@@ -199,18 +174,61 @@ pub fn logical_cpus_for_node(node: usize) -> Vec<usize> {
 /// NUMA-local cores come first; remote cores follow.
 /// Falls back to `physical_cores()` when NUMA info is unavailable.
 pub fn physical_cores_numa_sorted(preferred_node: Option<usize>) -> Vec<usize> {
-    let cores = physical_cores();
+    numa_sorted(physical_cores(), preferred_node)
+}
+
+/// Reorder `cores` so the ones on `preferred_node` come first; the relative order inside
+/// each group is kept. No-op when the node is unknown.
+pub fn numa_sorted(cores: Vec<usize>, preferred_node: Option<usize>) -> Vec<usize> {
     let Some(preferred) = preferred_node else { return cores; };
-    let mut local: Vec<usize> = Vec::new();
-    let mut remote: Vec<usize> = Vec::new();
-    for &cpu in &cores {
-        match numa_node_for_cpu(cpu) {
-            Some(n) if n == preferred => local.push(cpu),
-            _ => remote.push(cpu),
-        }
-    }
+    let (mut local, remote): (Vec<usize>, Vec<usize>) = cores
+        .into_iter()
+        .partition(|&cpu| numa_node_for_cpu(cpu) == Some(preferred));
     local.extend(remote);
     local
+}
+
+/// The CPUs this process may run on (`sched_getaffinity`): the mask inherited from
+/// `taskset`, a cpuset cgroup or a container. Empty when it cannot be read.
+pub fn allowed_cpus() -> Vec<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `set` is a plain bitmask, zero-initialised and sized as the kernel
+        // expects; sched_getaffinity only writes into it.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+                return Vec::new();
+            }
+            (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect()
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Keep one logical CPU per physical core. `cpus` yields `(cpu, package, core)`; the first
+/// CPU listed for a `(package, core)` pair wins, later SMT siblings are dropped.
+pub fn one_cpu_per_core(cpus: impl IntoIterator<Item = (usize, usize, usize)>) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::new();
+    cpus.into_iter()
+        .filter(|&(_, pkg, core)| seen.insert((pkg, core)))
+        .map(|(cpu, _, _)| cpu)
+        .collect()
+}
+
+/// One logical CPU per physical core, chosen only among `allowed`. This is what worker
+/// pinning must use: `physical_cores()` enumerates the whole machine and so hands out
+/// cores the process was told to stay off (#20).
+pub fn physical_cores_within(allowed: &[usize]) -> Vec<usize> {
+    let mut ids = allowed.to_vec();
+    ids.sort_unstable();
+    one_cpu_per_core(ids.into_iter().filter_map(|cpu| {
+        let core = read_topo(cpu, "core_id")?;
+        Some((cpu, read_topo(cpu, "physical_package_id").unwrap_or(0), core))
+    }))
 }
 
 // ── Host environment capture (issue #6) ─────────────────────────────────────
@@ -258,6 +276,39 @@ pub fn nic_speed_mbps(iface: &str) -> Option<u64> {
     }
 }
 
+/// Current RX ring size out of `ethtool -g <iface>` output.
+fn parse_rx_ring(ethtool_g: &str) -> Option<u64> {
+    let current = ethtool_g.split("Current hardware settings").nth(1)?;
+    current.lines()
+        .find_map(|l| l.trim().strip_prefix("RX:"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// RX ring size (descriptors per queue) and number of RX queues of `iface`. `None` when the
+/// driver does not report a ring (loopback, veth) or `ethtool` is missing.
+pub fn rx_ring(iface: &str) -> Option<(u64, u64)> {
+    let out = std::process::Command::new("ethtool").args(["-g", iface]).output().ok()?;
+    if !out.status.success() { return None; }
+    let ring = parse_rx_ring(&String::from_utf8_lossy(&out.stdout))?;
+    let queues = std::fs::read_dir(format!("/sys/class/net/{iface}/queues")).ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("rx-"))
+        .count() as u64;
+    if ring == 0 || queues == 0 { None } else { Some((ring, queues)) }
+}
+
+/// Whether `in_flight` queries outstanding at once are enough for their replies to overflow
+/// the generator's own RX rings.
+///
+/// Measured on an X710 (i40e), 8 queues of 512 descriptors = 4,096, kernel UDP closed loop at
+/// 2.2 to 3.5 M q/s (#25): no reply dropped by the NIC at 640 and 800 in flight, drops from
+/// 1,600 up (0.01 % of the queries, 0.03 % at 3,200, 0.07 % at 12,800). The replies to one
+/// batch come back together, and RSS does not spread them evenly: the rings overflow long
+/// before the window equals their total capacity. The threshold is a quarter of it.
+pub fn window_may_overflow_rx(in_flight: u64, ring: u64, queues: u64) -> bool {
+    in_flight > ring.saturating_mul(queues) / 4
+}
+
 /// JSON snapshot of the **generator** host + the egress NIC toward `target`.
 pub fn host_info_json(target: std::net::IpAddr) -> serde_json::Value {
     let (mem_total_kb, _) = read_proc_meminfo_total_and_avail_kb();
@@ -289,34 +340,111 @@ pub fn log_host_info(target: std::net::IpAddr) {
             nic_driver(&i).unwrap_or_else(|| "?".into()),
             nic_speed_mbps(&i).map(|s| format!("{s}Mb/s")).unwrap_or_else(|| "?".into())))
         .unwrap_or_else(|| "n/a".into());
+    // `get_physical` counts the machine's cores while `get` already follows the affinity
+    // mask and the cgroup: printing them side by side as "64c/4t" read as a 64-core host
+    // with 4 threads. Say which figure is the host's and which is this run's.
+    let allowed = allowed_cpus();
+    let usable_logical = if allowed.is_empty() { num_cpus::get() } else { allowed.len() };
+    let usable_physical = physical_cores_within(&allowed).len();
+    let here = if usable_logical < num_cpus::get_physical() {
+        format!(" | this run: {} logical CPU(s) on {} core(s)",
+            usable_logical,
+            if usable_physical > 0 { usable_physical } else { usable_logical })
+    } else {
+        String::new()
+    };
     eprintln!(
-        "[dnsmark] host: {} ({}c/{}t, {} NUMA) | egress NIC: {}",
-        model, num_cpus::get_physical(), num_cpus::get(), numa_node_count(), nic
+        "[dnsmark] host: {} ({} cores, {} NUMA node(s)){} | egress NIC: {}",
+        model, num_cpus::get_physical(), numa_node_count(), here, nic
     );
 }
 
-/// True iff this host is a Xeon E5 v2 (Ivy Bridge-EP, CPU family 6 model 62) AND
-/// `iface` is driven by ixgbe (Intel 82599 / X520). That exact combination has a
-/// QPI bottleneck that collapses the AF_XDP zero-copy datapath beyond ~16 busy
-/// cores (10 NIC-local + 6 cross-NUMA), so the worker budget is capped to 16 for
-/// it specifically. Every other CPU/NIC keeps the normal per-port budget.
-///
-/// Retained for reference / future tuning: since #15-P2 each NIC pins strictly to its
-/// own NUMA-local physical cores (no cross-node spill), so the special-case cap is no
-/// longer wired into the worker budget.
-#[allow(dead_code)]
-pub fn is_xeon_v2_x520(iface: &str) -> bool {
-    let xeon_v2 = std::fs::read_to_string("/proc/cpuinfo").map(|s| {
-        let f6 = s.lines().any(|l| l.starts_with("cpu family")
-            && l.split(':').nth(1).map(|v| v.trim() == "6").unwrap_or(false));
-        let m62 = s.lines().any(|l| l.starts_with("model") && !l.starts_with("model name")
-            && l.split(':').nth(1).map(|v| v.trim() == "62").unwrap_or(false));
-        f6 && m62
-    }).unwrap_or(false);
-    if !xeon_v2 { return false; }
-    if iface.is_empty() || !iface.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') {
-        return false;
+#[cfg(test)]
+mod affinity_tests {
+    use super::*;
+
+    #[test]
+    fn worker_cores_are_taken_only_from_the_allowed_cpus_one_per_physical_core() {
+        // 4 cores x 2 threads, siblings numbered cpu and cpu+4; the process is allowed
+        // CPUs 2,3 and their siblings 6,7 only (e.g. `taskset -c 2,3,6,7`).
+        let allowed = [2usize, 3, 6, 7];
+        let topo = allowed.iter().map(|&cpu| (cpu, 0usize, cpu % 4));
+        assert_eq!(one_cpu_per_core(topo), vec![2, 3]);
     }
-    std::fs::read_link(format!("/sys/class/net/{iface}/device/driver/module"))
-        .map(|pth| pth.to_string_lossy().contains("ixgbe")).unwrap_or(false)
+
+    #[test]
+    fn a_core_whose_first_sibling_is_masked_out_is_still_usable_through_the_other() {
+        // Only the second SMT thread of core 1 is allowed: the core must not be lost.
+        let topo = [(0usize, 0usize, 0usize), (5, 0, 1)];
+        assert_eq!(one_cpu_per_core(topo), vec![0, 5]);
+    }
+
+    #[test]
+    fn the_same_core_id_on_two_packages_is_two_cores() {
+        let topo = [(0usize, 0usize, 0usize), (1, 1, 0)];
+        assert_eq!(one_cpu_per_core(topo), vec![0, 1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_selected_worker_cores_never_leave_the_inherited_mask() {
+        let allowed = allowed_cpus();
+        assert!(!allowed.is_empty());
+        let cores = physical_cores_within(&allowed);
+        assert!(!cores.is_empty());
+        assert!(cores.iter().all(|c| allowed.contains(c)), "{cores:?} not within {allowed:?}");
+    }
+}
+
+#[cfg(test)]
+mod rx_ring_tests {
+    use super::{parse_rx_ring, window_may_overflow_rx};
+
+    #[test]
+    fn the_current_ring_size_is_read_not_the_maximum() {
+        let out = "Ring parameters for enp1s0f0np0:\nPre-set maximums:\nRX:\t\t\t8160\nRX Mini:\t\tn/a\n\
+                   RX Jumbo:\t\tn/a\nTX:\t\t\t8160\nCurrent hardware settings:\nRX:\t\t\t512\n\
+                   RX Mini:\t\tn/a\nRX Jumbo:\t\tn/a\nTX:\t\t\t512\n";
+        assert_eq!(parse_rx_ring(out), Some(512));
+        assert_eq!(parse_rx_ring("Ring parameters for lo:\n"), None);
+        assert_eq!(parse_rx_ring("Current hardware settings:\nRX:\t\tn/a\n"), None);
+    }
+
+    #[test]
+    fn the_note_matches_what_was_measured_on_8_queues_of_512() {
+        // No NIC drop measured at 640 and 800 in flight; drops measured from 1,600 up.
+        for quiet in [640, 800] { assert!(!window_may_overflow_rx(quiet, 512, 8), "{quiet}"); }
+        for lossy in [1_600, 3_200, 6_400, 12_800] { assert!(window_may_overflow_rx(lossy, 512, 8), "{lossy}"); }
+        // A ring of 4,096 took the default window without loss at every client count tried.
+        assert!(!window_may_overflow_rx(6_400, 4_096, 8));
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::route_iface;
+
+    const TABLE: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+eth0\t00000000\t0108A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+eth0\t0000000A\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0
+eth1\t0002010A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+eth2\t0003010A\t00000000\t0201\t0\t0\t0\t00FFFFFF\t0\t0\t0
+eth3\t0004010A\t00000000\t0000\t0\t0\t0\t00FFFFFF\t0\t0\t0
+bad\tzz\t00000000\t0001\t0\t0\t0\tqq\t0\t0\t0
+";
+    fn ip(a: u8, b: u8, c: u8, d: u8) -> u32 { u32::from(std::net::Ipv4Addr::new(a, b, c, d)) }
+
+    #[test]
+    fn the_most_specific_route_wins_whatever_its_place_in_the_table() {
+        assert_eq!(route_iface(TABLE, ip(10, 1, 2, 5)).as_deref(), Some("eth1"));
+        assert_eq!(route_iface(TABLE, ip(10, 9, 9, 9)).as_deref(), Some("eth0"));
+        assert_eq!(route_iface(TABLE, ip(192, 0, 2, 1)).as_deref(), Some("eth0"), "default route");
+    }
+
+    #[test]
+    fn a_rejecting_or_down_route_and_an_unreadable_line_route_nothing() {
+        assert_eq!(route_iface(TABLE, ip(10, 1, 3, 5)).as_deref(), Some("eth0"), "reject route skipped");
+        assert_eq!(route_iface(TABLE, ip(10, 1, 4, 5)).as_deref(), Some("eth0"), "down route skipped");
+        assert_eq!(route_iface("Iface\nbad\tzz\t0\t0001\t0\t0\t0\tqq\n", ip(1, 2, 3, 4)), None);
+    }
 }

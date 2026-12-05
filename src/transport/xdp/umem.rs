@@ -1,8 +1,7 @@
 // AF_XDP UMEM — shared memory region between kernel and user space.
-// Adapted from Runbound's xdp/umem.rs for a receive-only path (dnsmark
-// sends queries via regular UDP sockets and only receives via AF_XDP).
+// Adapted from Runbound's xdp/umem.rs. One UMEM per socket carries both directions: the
+// first RING_SIZE frames feed the fill ring (RX), the rest are the TX pool.
 
-#![allow(dead_code)]
 
 use std::os::fd::RawFd;
 use std::sync::atomic::{fence, Ordering};
@@ -86,6 +85,7 @@ pub struct SockaddrXdp {
 // ── Fill / completion ring (u64 UMEM offsets) ─────────────────────────────
 
 pub struct AddrRing {
+    /// The whole mapping, for `Drop`.
     _map:     *mut u8,
     _mapsize: usize,
     producer: *mut u32,
@@ -98,16 +98,16 @@ pub struct AddrRing {
 
 unsafe impl Send for AddrRing {}
 
-impl AddrRing {
-    pub fn zeroed() -> Self {
-        AddrRing {
-            _map: ptr::null_mut(), _mapsize: 0,
-            producer: ptr::null_mut(), consumer: ptr::null_mut(),
-            flags: ptr::null_mut(), descs: ptr::null_mut(),
-            size: 0, mask: 0,
-        }
+impl Drop for AddrRing {
+    fn drop(&mut self) {
+        // SAFETY: `_map` / `_mapsize` are exactly what mmap returned for this ring, and no
+        // pointer into it outlives the ring. Without this the mapping kept a reference on the
+        // socket: close() did not release the queue or the UMEM until the process exited.
+        unsafe { munmap(self._map as *mut libc::c_void, self._mapsize); }
     }
+}
 
+impl AddrRing {
     pub fn enqueue_batch(&self, addrs: &[u64]) -> usize {
         let prod = unsafe { ptr::read_volatile(self.producer) };
         let cons = unsafe { ptr::read_volatile(self.consumer) };
@@ -123,8 +123,14 @@ impl AddrRing {
     }
 
     pub fn dequeue_all(&self) -> Vec<u64> {
-        fence(Ordering::Acquire);
+        // Order: the producer index, THEN the fence, THEN the slots it covers. An acquire
+        // fence placed before the index load orders nothing about that load, so on a weakly
+        // ordered CPU the slot loads could be satisfied before the index arrived - reading a
+        // slot the kernel had not written yet. x86 never reorders load-load, which is why
+        // this was invisible on the bench; aarch64 is a published target and does.
         let prod = unsafe { ptr::read_volatile(self.producer) };
+        fence(Ordering::Acquire);
+        // Our own index: we are its only writer, so it needs no ordering of its own.
         let cons = unsafe { ptr::read_volatile(self.consumer) };
         let available = prod.wrapping_sub(cons) as usize;
         let mut out = Vec::with_capacity(available);
@@ -133,25 +139,31 @@ impl AddrRing {
             out.push(unsafe { ptr::read_volatile(self.descs.add(idx as usize)) });
         }
         if available > 0 {
+            // The slots are handed back only once they have been read: without this the
+            // kernel could refill one whose load was still in flight.
+            fence(Ordering::Release);
             unsafe { ptr::write_volatile(self.consumer, cons.wrapping_add(available as u32)); }
         }
         out
     }
 
     pub fn needs_wakeup(&self) -> bool {
+        // A hint the kernel sets; the fence goes after the load, where it orders what we do
+        // about it. Before the load it ordered nothing.
+        let flags = unsafe { ptr::read_volatile(self.flags) };
         fence(Ordering::Acquire);
-        (unsafe { ptr::read_volatile(self.flags) } & XDP_RING_NEED_WAKEUP) != 0
+        (flags & XDP_RING_NEED_WAKEUP) != 0
     }
 }
 
 // ── RX ring (XdpDesc descriptors) ─────────────────────────────────────────
 
 pub struct DescRing {
+    /// The whole mapping, for `Drop`.
     _map:     *mut u8,
     _mapsize: usize,
     producer: *mut u32,
     consumer: *mut u32,
-    pub flags: *mut u32,
     descs:    *mut XdpDesc,
     pub size: u32,
     pub mask: u32,
@@ -160,21 +172,31 @@ pub struct DescRing {
 unsafe impl Send for DescRing {}
 
 impl DescRing {
-    pub fn zeroed() -> Self {
-        DescRing {
-            _map: ptr::null_mut(), _mapsize: 0,
-            producer: ptr::null_mut(), consumer: ptr::null_mut(),
-            flags: ptr::null_mut(), descs: ptr::null_mut(),
-            size: 0, mask: 0,
-        }
+    /// Descriptors produced and not yet consumed by the other side.
+    pub fn pending(&self) -> u32 {
+        // SAFETY: both pointers lie inside this ring's live mapping.
+        let (prod, cons) = unsafe { (ptr::read_volatile(self.producer), ptr::read_volatile(self.consumer)) };
+        prod.wrapping_sub(cons)
     }
+}
 
+impl Drop for DescRing {
+    fn drop(&mut self) {
+        // SAFETY: as for `AddrRing`.
+        unsafe { munmap(self._map as *mut libc::c_void, self._mapsize); }
+    }
+}
+
+impl DescRing {
     /// Submit descriptors to the TX ring.  Returns number actually enqueued.
     pub fn produce_tx(&self, descs: &[XdpDesc]) -> usize {
         let prod = unsafe { ptr::read_volatile(self.producer) };
         let cons = unsafe { ptr::read_volatile(self.consumer) };
         let free = self.size.wrapping_sub(prod.wrapping_sub(cons)) as usize;
         let n = descs.len().min(free);
+        // A composite volatile store gives no guarantee of its own about field order or
+        // atomicity; what makes this safe is the release fence below, which publishes the
+        // index only once every field of every descriptor is written.
         for (i, desc) in descs[..n].iter().enumerate() {
             let idx = prod.wrapping_add(i as u32) & self.mask;
             unsafe { ptr::write_volatile(self.descs.add(idx as usize), *desc); }
@@ -187,8 +209,11 @@ impl DescRing {
     }
 
     pub fn consume_rx(&self) -> Vec<XdpDesc> {
-        fence(Ordering::Acquire);
+        // Same ordering as `AddrRing::dequeue_all`, and for the same reason: the index, the
+        // fence, then the descriptors. A descriptor read before its index is published is a
+        // descriptor the kernel may not have written.
         let prod = unsafe { ptr::read_volatile(self.producer) };
+        fence(Ordering::Acquire);
         let cons = unsafe { ptr::read_volatile(self.consumer) };
         let available = prod.wrapping_sub(cons) as usize;
         if available == 0 { return Vec::new(); }
@@ -197,13 +222,9 @@ impl DescRing {
             let idx = cons.wrapping_add(i as u32) & self.mask;
             out.push(unsafe { ptr::read_volatile(self.descs.add(idx as usize)) });
         }
+        fence(Ordering::Release);
         unsafe { ptr::write_volatile(self.consumer, cons.wrapping_add(available as u32)); }
         out
-    }
-
-    pub fn needs_wakeup(&self) -> bool {
-        fence(Ordering::Acquire);
-        (unsafe { ptr::read_volatile(self.flags) } & XDP_RING_NEED_WAKEUP) != 0
     }
 }
 
@@ -312,7 +333,8 @@ impl Umem {
             }
         }
 
-        let offsets = get_mmap_offsets(xsk_fd)?;
+        let offsets = get_mmap_offsets(xsk_fd)
+            .inspect_err(|_| { unsafe { munmap(area as *mut libc::c_void, area_len); } })?;
 
         let fill = mmap_addr_ring(xsk_fd, XDP_UMEM_PGOFF_FILL_RING, &offsets.fr, RING_SIZE)
             .inspect_err(|_| { unsafe { munmap(area as *mut libc::c_void, area_len); } })?;
@@ -415,7 +437,6 @@ pub unsafe fn mmap_desc_ring(
         _map: map, _mapsize: mapsize,
         producer: map.add(off.producer as usize) as *mut u32,
         consumer: map.add(off.consumer as usize) as *mut u32,
-        flags:    map.add(off.flags    as usize) as *mut u32,
         descs:    map.add(off.desc     as usize) as *mut XdpDesc,
         size, mask: size - 1,
     })

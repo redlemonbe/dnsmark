@@ -3,8 +3,7 @@
 **RunASM™**, **Runbound™**, **RunX540™**, **dnsmark™** and **RunPerf™**, together with their
 associated logos, are trademarks of the RunASM project, used in commerce.
 
-The **source code** is licensed under AGPL-3.0 (and, for the products, a separate commercial
-license). **Those licenses cover the code only — they grant no right to use the project names
+The **source code** of dnsmark is licensed under the MIT License. **That license covers the code only — it grants no right to use the project names
 or logos.** Trademark rights are reserved and are independent from the copyright license.
 
 ## You may, without asking

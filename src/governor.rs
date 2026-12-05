@@ -3,8 +3,18 @@
 // benchmark confounder (the same binary swings several Mqps between a governor
 // that is `powersave`/`schedutil` and one pinned to `performance`).
 
-pub struct GovernorGuard {
-    saved: Vec<(String, String)>, // (path, previous governor)
+pub struct GovernorGuard;
+
+/// (path, previous governor) of every CPU this process switched. A static, not a field: the
+/// release profile aborts on panic, so the panic hook has to be able to reach it.
+static SAVED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Give every CPU its governor back. Called on drop and by the panic hook.
+pub fn restore_all() {
+    let Ok(mut saved) = SAVED.try_lock() else { return };
+    for (p, prev) in saved.drain(..) {
+        let _ = std::fs::write(p, prev);
+    }
 }
 
 impl GovernorGuard {
@@ -29,14 +39,13 @@ impl GovernorGuard {
         if !saved.is_empty() {
             eprintln!("[dnsmark] CPU governor pinned to performance ({} cores)", saved.len());
         }
-        Self { saved }
+        if let Ok(mut all) = SAVED.lock() { all.extend(saved); }
+        Self
     }
 }
 
 impl Drop for GovernorGuard {
     fn drop(&mut self) {
-        for (p, prev) in &self.saved {
-            let _ = std::fs::write(p, prev);
-        }
+        restore_all();
     }
 }

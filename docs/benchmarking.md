@@ -81,8 +81,9 @@ generator (one source IP), all UDP traffic lands on **one RX queue → one core*
 collapsing throughput to a single core's worth. Adding source+destination ports
 (`sdfn`) distributes load across all queues, so RX scales with active cores.
 
-dnsmark fans queries across the receiver's RSS queues. In **kernel mode** each
-worker sends from its own UDP source port (a kernel socket per `-c` worker). With
+dnsmark fans queries across the receiver's RSS queues. In **kernel mode** each `-c`
+client is a kernel socket with its own UDP source port (clients are spread over at most one
+worker thread per usable core, so `-c` can exceed the core count). With
 **`--xdp`**, each worker **cycles its source port over a wide range**
 (`SPORT_SPREAD=2048`), so query traffic carries thousands of
 distinct 5-tuples and spreads across the receiver's full RSS — run enough workers
@@ -104,6 +105,85 @@ Set this explicitly; the default spread may not be uniform.
 > and it overrides the `equal 16` setting above without restoring it. This affects
 > **ramp mode only**; flood and closed-loop modes use the full spread. Re-apply
 > `ethtool -X <nic> equal 16` afterward if you continue with other modes.
+
+### 2.3b The generator NIC on the kernel transport: one queue per worker core
+
+This is about the machine that runs dnsmark, not the server under test, and only about the
+kernel-UDP transport (`--xdp` has its own placement).
+
+A kernel-UDP run is bounded by where the generator NIC's receive softirq runs and by how many
+queues feed it. dnsmark places the interrupts and the transmit queues itself for the run (see
+`--no-irq-steering` in the README); what it does not do is change the number of queues,
+because that takes the link down. Measured (5995WX, X710, 16 worker cores, 64 clients, 5 s,
+median of 3):
+
+| generator NIC queues | M q/s |
+|---|---|
+| 8 | 4.0 |
+| 16 | 8.4 |
+
+So, either once, before a series of runs:
+
+```bash
+ethtool -L <nic> combined <worker cores>     # link down for about a second (0.4-1.2 s on an X710)
+ethtool -X <nic> default                     # a table set by hand keeps the old queues only
+```
+
+or per run, undone at the end: `dnsmark ... --nic-queues auto`.
+
+dnsmark prints a note at the start of a run when the NIC has fewer queues than worker cores.
+Run it as root (or the placement is skipped and the run is the slower one), stop `irqbalance`
+for the duration, and keep the ring at its default size: a larger RX ring costs throughput,
+and the default in-flight window (3,200) is sized for it.
+
+### 2.3c Benching DoQ
+
+DoQ is not the kernel path and not AF_XDP: it is `quinn` on both sides, and the figures are
+CPU-bound well below the link. Three things to get right before reading one.
+
+**The target has to serve DoQ at all.** With Runbound: build it with the feature (it is not in
+`default`), give it a certificate and a port, and check it answers before putting load on it.
+
+```bash
+cargo build --release --features doq
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout key.pem -out cert.pem -days 30 -subj "/CN=dut" \
+    -addext "subjectAltName=IP:10.159.0.2"
+# in runbound.conf, server section:
+#   tls-service-pem: "/path/cert.pem"
+#   tls-service-key: "/path/key.pem"
+#   quic-port: 29953          <- the DoQ port is `quic-port`, not `doq-port`
+#   doq-enabled: yes
+kdig +quic -p 29953 @10.159.0.2 +tls-ca=cert.pem +tls-hostname=dut example.org A
+```
+
+A `doq-port:` line parses as a pass-through directive and changes nothing: the listener then
+takes its default port (853), which an unprivileged process cannot bind, and the log says
+`DoQ bind failed - skipping`. A binary built without the feature says
+`DoQ not started - this binary was built without the doq feature`.
+
+**Then the load.** `-c` is connections, `--max-outstanding` streams per connection:
+
+```bash
+dnsmark -s 10.159.0.2 -p 29953 --protocol doq --tls-insecure -d corpus.txt -c 16 -l 10
+```
+
+**What the figures mean.** A stream per query costs more than a pipelined byte stream. With
+both sides sharing one container's 16 cores, 20 s runs, same `-c` on both transports: DoQ
+308,139 q/s (p50 1.93 ms) against DoT 638,763 q/s (p50 0.80 ms) at 8 connections, and DoQ
+284,776 q/s (p50 4.02 ms) against DoT 1,116,460 q/s (p50 1.24 ms) at 16. Read that as the cost
+of the path on a shared box, not as the server's DoQ capacity, and not as the price of RFC
+9250 alone: the target's QUIC crypto competes with the generator for the same cores, and the
+split between protocol, CPU and `quinn` needs two machines to measure. Compare DoQ with DoQ,
+on one rig, with the generator's own stack stated - `quinn` here, the same one Runbound uses,
+which is why a change in the layer under it is visible on the server side only.
+
+Two figures the DoQ line of the report adds, and what to do about them: queries that never got
+a stream within `-t` (the target grants fewer concurrent streams than `--max-outstanding`:
+lower it, they are errors and not timeouts because the target never saw them), and queries the
+end of the run cut short (one per connection is normal; they are loss, not timeouts). The
+queries carry no EDNS0/OPT, so a DoQ run here says nothing about padding or large answers.
+
 
 ### 2.4 Ring buffers at maximum
 
@@ -299,18 +379,12 @@ dos-à-dos). Use **medians** from multiple samples, not the peak reading.
 
 ## 5. Gotchas
 
-### 5.1 ARP-unresolved TX fallback
+### 5.1 ARP-unresolved target
 
-When the server's MAC address is not ARP-resolved, dnsmark cannot build zero-copy
-frames and **falls back to the kernel `sendmmsg` path**, emitting a loud `WARN`.
-`Queries sent` increments normally, but **nothing leaves the NIC over zero-copy**:
-`tx_bytes_nic` on the generator stays flat. Always verify `tx_bytes_nic` on the
-generator side.
-
-```bash
-# workaround: pin the ARP entry permanently
-ip neigh replace <server-ip> lladdr <server-mac> dev <nic> nud permanent
-```
+When the server's MAC address cannot be resolved (dnsmark triggers ARP and waits up to 2 s),
+an `--xdp` run **stops with an error** naming the address and the `ip neigh replace` command
+that pins it. It used to fall back to the kernel `sendmmsg` path and still report an AF_XDP
+run.
 
 ### 5.2 Corrupted NIC/XDP state after repeated runs
 

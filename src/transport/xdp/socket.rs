@@ -1,13 +1,12 @@
 // AF_XDP socket creation and NIC binding for dnsmark.
-// Receive-only path: dnsmark sends queries via regular UDP sockets and
-// captures DNS responses (src_port=53) via AF_XDP.
+// One socket per NIC queue, owned by one worker: queries leave through its TX ring and the
+// DNS responses (src_port=53) come back through its RX ring.
 
-#![allow(dead_code)]
 
 use std::os::fd::RawFd;
 
 use super::umem::{
-    Umem, DescRing, AddrRing,
+    Umem, DescRing,
     SOL_XDP, XDP_RX_RING, XDP_TX_RING,
     XDP_PGOFF_RX_RING, XDP_PGOFF_TX_RING,
     RING_SIZE, SockaddrXdp,
@@ -23,18 +22,6 @@ pub struct XskSocket {
     pub rx:      DescRing,
     pub tx:      DescRing,
     pub tx_pool: Vec<u64>,
-}
-
-impl XskSocket {
-    /// Extract TX ring, completion ring, and frame pool before moving the
-    /// socket into the RX receiver thread.  Leaves zeroed stubs in their
-    /// place so the receiver thread only uses rx + umem.fill.
-    pub fn extract_tx(&mut self) -> (DescRing, AddrRing, Vec<u64>) {
-        let tx   = std::mem::replace(&mut self.tx,       DescRing::zeroed());
-        let comp = std::mem::replace(&mut self.umem.comp, AddrRing::zeroed());
-        let pool = std::mem::take(&mut self.tx_pool);
-        (tx, comp, pool)
-    }
 }
 
 impl Drop for XskSocket {
@@ -69,7 +56,7 @@ pub unsafe fn create_xsk_socket(
         }
     }
 
-    let (rx_off, tx_off) = get_rx_tx_offsets(fd)?;
+    let (rx_off, tx_off) = get_rx_tx_offsets(fd).inspect_err(|_| { libc::close(fd); })?;
     let rx = mmap_desc_ring(fd, XDP_PGOFF_RX_RING, &rx_off, RING_SIZE)
         .inspect_err(|_| { libc::close(fd); })?;
     let tx = mmap_desc_ring(fd, XDP_PGOFF_TX_RING, &tx_off, RING_SIZE)
@@ -141,12 +128,57 @@ pub fn iface_for_server(server: std::net::IpAddr) -> Option<String> {
                     Some(iface)
                 })
         }
-        std::net::IpAddr::V6(_) => {
-            let iface = default_interface()?;
-            tracing::debug!(iface = %iface, "XDP: interface selected via routing table");
-            Some(iface)
+        std::net::IpAddr::V6(v6) => {
+            // Same rule as IPv4: the interface that holds an address in the target's prefix,
+            // and only then the default route. Taking the default route first put the frames
+            // on the management NIC whenever the bench link was not the default one.
+            getifaddrs_iface_for_subnet_v6(v6).or_else(|| {
+                let iface = default_interface()?;
+                tracing::debug!(iface = %iface, "XDP: interface selected via routing table");
+                Some(iface)
+            })
         }
     }
+}
+
+/// Use `getifaddrs()` to find the first non-loopback interface whose IPv6 address lies in
+/// the same prefix as `server`. A link-local target matches the interface that holds a
+/// link-local address in `fe80::/64`, which is every interface, so the longest prefix wins.
+fn getifaddrs_iface_for_subnet_v6(server: std::net::Ipv6Addr) -> Option<String> {
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 { return None; }
+    let target = server.octets();
+    let mut best: Option<(u32, String)> = None;
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() { continue; }
+        if unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int != libc::AF_INET6 { continue; }
+        let name = match unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_str() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if name == "lo" { continue; }
+        let (addr, mask) = unsafe {
+            let a = &*(ifa.ifa_addr    as *const libc::sockaddr_in6);
+            let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in6);
+            (a.sin6_addr.s6_addr, m.sin6_addr.s6_addr)
+        };
+        let bits: u32 = mask.iter().map(|b| b.count_ones()).sum();
+        if bits == 0 { continue; }
+        if (0..16).all(|i| (addr[i] & mask[i]) == (target[i] & mask[i]))
+            && best.as_ref().is_none_or(|(b, _)| bits > *b)
+        {
+            best = Some((bits, name.to_owned()));
+        }
+    }
+    unsafe { libc::freeifaddrs(ifap); }
+    if let Some((bits, name)) = &best {
+        tracing::debug!(iface = %name, server = %server, prefix_bits = bits,
+            "XDP: interface selected via getifaddrs() for the prefix of the server IP");
+    }
+    best.map(|(_, n)| n)
 }
 
 /// Use `getifaddrs()` to find the first non-loopback interface whose IPv4
@@ -247,10 +279,7 @@ pub fn is_virtual_interface(iface: &str) -> bool {
     }
     let uevent = std::fs::read_to_string(format!("/sys/class/net/{iface}/uevent"))
         .unwrap_or_default();
-    if uevent.lines().any(|l| l.trim() == "DEVTYPE=vlan") {
-        return false;
-    }
-    true
+    !uevent.lines().any(|l| l.trim() == "DEVTYPE=vlan")
 }
 
 /// Try to find a physical parent of a virtual interface.
@@ -302,24 +331,11 @@ fn first_physical_bridge_port(bridge: &str) -> Option<String> {
     None
 }
 
-/// Number of TX queues on `iface`.
-pub fn get_tx_queue_count(iface: &str) -> u32 {
-    let path = format!("/sys/class/net/{iface}/queues");
-    std::fs::read_dir(&path)
-        .map(|dir| {
-            dir.filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().starts_with("tx-"))
-                .count() as u32
-        })
-        .unwrap_or(1)
-        .max(1)
-}
-
 // ---------------------------------------------------------------------------
 // AF_XDP per-socket statistics (XDP_STATISTICS getsockopt).
 // Layout from the kernel UAPI (include/uapi/linux/if_xdp.h struct xdp_statistics).
 // Written from the UAPI definition only — no bpftool/libbpf code is used here,
-// so this stays AGPL-clean. Valid even in zero-copy mode, where ethtool -S
+// so no third-party code is carried here. Valid even in zero-copy mode, where ethtool -S
 // counters are blind on the ixgbe (82599/X520) datapath.
 // ---------------------------------------------------------------------------
 pub const XDP_STATISTICS: libc::c_int = 7;

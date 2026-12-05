@@ -22,6 +22,9 @@ pub fn write_csv(snap: &StatsSnapshot, path: &Path) -> anyhow::Result<()> {
         "p99_us",
         "p999_us",
         "max_us",
+        "timeouts",
+        "errors",
+        "send_qps",
     ])?;
     wtr.write_record([
         snap.queries_sent.to_string(),
@@ -41,6 +44,9 @@ pub fn write_csv(snap: &StatsSnapshot, path: &Path) -> anyhow::Result<()> {
         snap.p99_us.to_string(),
         snap.p999_us.to_string(),
         snap.max_us.to_string(),
+        snap.timeouts.to_string(),
+        snap.errors.to_string(),
+        format!("{:.0}", snap.send_qps),
     ])?;
     wtr.flush()?;
     Ok(())

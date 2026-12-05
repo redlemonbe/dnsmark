@@ -11,6 +11,71 @@ static XDP_PROG: &[u8] = include_bytes!(env!("XDP_BPF_OBJ"));
 /// RAII handle — dropping this detaches the XDP program from the NIC.
 pub struct XdpHandle {
     _bpf: Ebpf,
+    rss: RssRestore,
+}
+
+/// Puts the NIC's RSS indirection table back when the run ends. `--xdp` rewrites it
+/// (`ethtool -X <if> equal N`, N = 1 in closed-loop mode) and used to leave it that way: after
+/// a closed-loop AF_XDP run every later kernel-UDP run on that NIC received all its replies on
+/// RX queue 0 (measured: 3.4 M q/s down to 0.63 M) until someone ran `ethtool -X default`.
+///
+/// What it puts back is the table as it was, read before the first rewrite. Restoring the
+/// driver default instead (`ethtool -X <if> default`) was wrong on any host whose table had
+/// been set deliberately - a weighted table, or `equal` over a subset - and dnsmark left that
+/// host with a table nobody had asked for. The default is still the fallback, for a driver
+/// that will not give its table back.
+#[derive(Default)]
+pub struct RssRestore(std::sync::Mutex<Option<(String, Option<Vec<u32>>)>>);
+
+/// Interfaces whose RSS table is currently rewritten, with the table to put back, for the
+/// panic hook (the release profile aborts on panic: `Drop` does not run there).
+static RSS_REWRITTEN: std::sync::Mutex<Vec<(String, Option<Vec<u32>>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Put `iface`'s table back: the one it had when dnsmark took it, or the driver default when
+/// it could not be read.
+fn rss_put_back(iface: &str, saved: Option<&Vec<u32>>) {
+    if let Some(table) = saved {
+        if crate::rss::set_indirection(iface, Some(table)) { return; }
+        tracing::warn!(
+            "[XDP] could not write {}'s own RSS table back ({} entries): falling back to the \
+             driver default, which may not be what it had.", iface, table.len());
+    }
+    let _ = std::process::Command::new("ethtool").args(["-X", iface, "default"]).output();
+}
+
+/// Reset every RSS table this process rewrote. For the panic hook.
+pub fn restore_rss_all() {
+    let Ok(mut all) = RSS_REWRITTEN.try_lock() else { return };
+    for (iface, saved) in all.drain(..) { rss_put_back(&iface, saved.as_ref()); }
+}
+
+impl Drop for RssRestore {
+    fn drop(&mut self) {
+        let entry = self.0.lock().ok().and_then(|mut g| g.take());
+        if let Some((iface, saved)) = entry {
+            if let Ok(mut all) = RSS_REWRITTEN.lock() { all.retain(|(i, _)| *i != iface); }
+            rss_put_back(&iface, saved.as_ref());
+        }
+    }
+}
+
+impl XdpHandle {
+    /// Call once the RSS table of `iface` has been rewritten: it is reset to the driver
+    /// default when this handle is dropped. (Not on SIGKILL: nothing runs then.)
+    pub fn restore_rss_on_drop(&self, iface: &str) {
+        // Read before anything else here: this is the table the run found, which is what the
+        // host gets back. A driver that does not expose it leaves `None`, and the fallback is
+        // the driver default, as before.
+        let saved = crate::rss::indirection(iface);
+        if saved.is_none() {
+            tracing::warn!(
+                "[XDP] {} does not give its RSS table back: on exit dnsmark can only reset it \
+                 to the driver default.", iface);
+        }
+        if let Ok(mut g) = self.rss.0.lock() { *g = Some((iface.to_string(), saved.clone())); }
+        if let Ok(mut all) = RSS_REWRITTEN.lock() { all.push((iface.to_string(), saved)); }
+    }
 }
 
 /// Best-effort: clear any XDP program already attached to `iface`, via netlink
@@ -18,6 +83,20 @@ pub struct XdpHandle {
 /// previously hard-killed run (SIGKILL never runs `XdpHandle::drop`) otherwise
 /// wedges the next attach and silently breaks TX. Doing this automatically keeps
 /// dnsmark out-of-the-box: the user never has to run `ip link set <if> xdp off`.
+/// What `ip` says is attached to `iface`'s XDP hook, when it can be asked. `None` when
+/// nothing is attached, when `ip` is missing, or when its output does not say: this only
+/// feeds a warning, so not knowing is not an error.
+fn attached_xdp(iface: &str) -> Option<String> {
+    let out = std::process::Command::new("ip")
+        .args(["-details", "link", "show", "dev", iface])
+        .output()
+        .ok()?;
+    if !out.status.success() { return None; }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let at = text.find("prog/xdp")?;
+    Some(text[at..].split_whitespace().take(6).collect::<Vec<_>>().join(" "))
+}
+
 fn force_detach_xdp(iface: &str) {
     let ifindex = {
         let c = match std::ffi::CString::new(iface) { Ok(c) => c, Err(_) => return };
@@ -117,16 +196,38 @@ impl XdpHandle {
 
         program.load().map_err(|e| format!("XDP prog load: {e}"))?;
 
-        // Clear any stale XDP program from a previously killed run before we
-        // attach ours (otherwise the attach can succeed while TX stays wedged).
+        // Clear any stale XDP program from a previously killed run before we attach ours
+        // (otherwise the attach can succeed while TX stays wedged). This removes WHATEVER is
+        // attached, ours or not, so say what is being removed: on a host where something
+        // else owns the XDP hook, a run used to take it away without a word.
+        if let Some(attached) = attached_xdp(iface) {
+            tracing::warn!(
+                "[XDP] {} already has an XDP program attached ({}): dnsmark is removing it to \
+                 attach its own, and does not put it back. Stop that program yourself, or \
+                 bench another interface, if it was not a leftover dnsmark run.",
+                iface, attached);
+        }
         force_detach_xdp(iface);
 
-        program
-            .attach(iface, XdpFlags::DRV_MODE)
-            .or_else(|_| program.attach(iface, XdpFlags::SKB_MODE))
-            .map_err(|e| format!("XDP attach to {iface}: {e}"))?;
+        // Which mode attached matters for every figure that follows: native (DRV) runs in the
+        // driver, generic (SKB) allocates an skb per frame and costs several times more. The
+        // fallback used to be silent, so a slow run looked like a slow server.
+        let mode = match program.attach(iface, XdpFlags::DRV_MODE) {
+            Ok(_) => "native (DRV_MODE)",
+            Err(drv_err) => {
+                program.attach(iface, XdpFlags::SKB_MODE)
+                    .map_err(|e| format!("XDP attach to {iface}: {e}"))?;
+                tracing::warn!(
+                    "[XDP] {} does not take a native XDP program ({}): attached in GENERIC \
+                     mode (SKB), which allocates a socket buffer per frame. Expect a fraction \
+                     of the rate, and do not read it as the server's ceiling.",
+                    iface, drv_err);
+                "generic (SKB_MODE)"
+            }
+        };
+        tracing::info!("[XDP] program attached to {} in {} mode", iface, mode);
 
-        Ok(XdpHandle { _bpf: bpf })
+        Ok(XdpHandle { _bpf: bpf , rss: RssRestore::default() })
     }
 
     /// Register an AF_XDP socket in the XSKMAP at `queue_id`.
